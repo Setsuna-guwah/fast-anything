@@ -42,8 +42,13 @@ pub fn next(cmd: &str) {
 }
 
 pub fn scan(s: &ScanOut) {
-    ui::ok(format!("{} ran in {} under the profiler", bold(s.command.join(" ")), secs(s.wall)));
-    ui::line(format!("  {}", dim(overhead_line(s))));
+    if s.command.is_empty() {
+        // scan --profile / --method: nothing ran here
+        ui::ok(format!("ranked {} of samples from the recordings", secs(s.wall).trim()));
+    } else {
+        ui::ok(format!("{} ran in {} under the profiler", bold(s.command.join(" ")), secs(s.wall)));
+        ui::line(format!("  {}", dim(overhead_line(s))));
+    }
     ui::line("");
     if s.hotspots.is_empty() {
         ui::line("  No functions from your own code showed up. Is the app doing its work in a library?");

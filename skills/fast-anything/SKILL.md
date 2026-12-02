@@ -27,6 +27,35 @@ The `fast-anything` CLI measures, records, builds, checks and swaps. You write t
 6. Tell the user the end-to-end speedup, the per-call speedup, and how to undo
    (`fast-anything disable <id>`, or `FAST_ANYTHING_DISABLE=1` for a single run).
 
+## Java you don't launch yourself (modded servers, jars, decompiled sources)
+
+This build runs on **JDK 21+** (Maven, Gradle, Kotlin; `java App.java` needs 22+) with no `--enable-preview`.
+For code fast-anything can't start, such as a Forge server:
+
+1. **Scan from a recording you already have**:
+   `fast-anything scan --profile server.jfr --sources DIR [--sources DIR...] [--mappings srg-mojang.tsv]`.
+   It takes `.jfr` (streamed, so multi-GB files are fine) and `.sparkprofile`. Pass the folders in the order
+   the runtime loads them (Forge-patched classes before vanilla); the first folder with a class wins.
+   `--mappings` turns SRG names (`m_14019_`) into the names in decompiled sources. It never touches the server.
+   Add a method no profile shows with `--method pkg.Class.method`. Overloads get `:line` in their id.
+2. **Record calls** (pick one):
+   - Straight from the jar, no app: `fast-anything port <id> --classpath JARS [--seeds args.jsonl]`
+     (made-up arguments from the types when no seeds; edge cases are derived either way).
+   - On a real server: `fast-anything mixin <id> --mod MODDIR` adds a recorder Mixin to a Forge mod
+     (`remap = false`, SRG names). Build the mod, run the server or bench with the two `FAST_ANYTHING_RECORD_*`
+     variables it prints, stop it normally, then `fast-anything port <id> --calls FILE --mixin MODDIR`, and
+     `fast-anything mixin <id> --mod MODDIR --remove`.
+3. **Switch on in a mod**: with `--mixin MODDIR` on `port`, `enable`/`disable` write and remove a Mixin and the
+   bridge in that mod instead of editing sources. Rebuild the mod. `FAST_ANYTHING_LIB_DIR` points the bridge at the
+   port's library on another machine.
+4. **Check an existing Rust reimplementation** (e.g. Ferrocraft) instead of writing a port:
+   `fast-anything port <id> --classpath JARS --use-crate PATH/TO/CRATE`, write `src/port.rs` as a thin adapter
+   calling that crate, then `verify`. A mismatch is a finding about that crate; don't hide it in the adapter.
+
+Expect most hot game code to be blocked (instance methods, world objects). The bridge costs microseconds per
+call, so a tiny method called millions of times (e.g. `Mth.lerp3`) verifies as slower: say so instead of
+`enable --force`.
+
 ## Don't
 
 - Don't edit the original Python function: the block appended to its module does the swap.

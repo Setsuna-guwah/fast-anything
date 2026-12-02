@@ -218,7 +218,29 @@ pub struct PortOut {
     pub task: String,
 }
 
+/// Where  port  gets a function's calls from.
+pub enum RecordFrom {
+    /// Running the app the scan ran.
+    App,
+    /// A file of calls recorded elsewhere (Java: the recorder  fast-anything mixin  puts in a mod).
+    Calls(PathBuf),
+    /// Calling the method straight from these jars (Java), with seeds or made-up arguments.
+    Jar { classpath: String, seeds: Option<PathBuf> },
+}
+
+/// Java extras for  port : where its calls come from, an existing crate the port calls, and the
+/// Forge mod whose Mixin switches it on.
+pub struct PortOpts {
+    pub from: RecordFrom,
+    pub use_crate: Option<PathBuf>,
+    pub mixin: Option<PathBuf>,
+}
+
 pub fn port(root: &Path, id: Option<&str>, samples: usize) -> Result<PortOut> {
+    port_with(root, id, samples, PortOpts { from: RecordFrom::App, use_crate: None, mixin: None })
+}
+
+pub fn port_with(root: &Path, id: Option<&str>, samples: usize, opts: PortOpts) -> Result<PortOut> {
     let mut ctx = Ctx::open(root)?;
     let exe = ctx.runtime()?.to_string();
     let lang = ctx.state.lang;
@@ -231,9 +253,34 @@ pub fn port(root: &Path, id: Option<&str>, samples: usize) -> Result<PortOut> {
     let dir = ctx.root.join(&crate_rel);
     fs::create_dir_all(&dir)?;
 
-    ui::step(format!("running the app again to record real calls to {}", ui::bold(&hs.id)));
-    let app_args = ctx.state.command[1..].to_vec();
-    let rec = lang.record(&ctx, &exe, &app_args, &hs, &dir.join("recordings.jsonl"), samples.max(1))?;
+    ensure!(
+        lang == Lang::Java
+            || (matches!(opts.from, RecordFrom::App) && opts.use_crate.is_none() && opts.mixin.is_none()),
+        "--calls, --classpath, --use-crate and --mixin are for Java"
+    );
+    let out = dir.join("recordings.jsonl");
+    let rec = match &opts.from {
+        RecordFrom::App => {
+            ensure!(
+                !ctx.state.command.is_empty(),
+                "the last scan came from recordings, not a run of the app: give  --classpath JARS  (call {} straight from its jar) or  --calls FILE  (calls recorded by  fast-anything mixin {}  in a mod)",
+                hs.id,
+                hs.id
+            );
+            ui::step(format!("running the app again to record real calls to {}", ui::bold(&hs.id)));
+            let app_args = ctx.state.command[1..].to_vec();
+            lang.record(&ctx, &exe, &app_args, &hs, &out, samples.max(1))?
+        }
+        RecordFrom::Calls(file) => {
+            ui::step(format!("importing the calls to {} recorded in {}", ui::bold(&hs.id), file.display()));
+            crate::jvmpack::import_calls(&ctx.root.join(file), &out)?
+        }
+        RecordFrom::Jar { classpath, seeds } => {
+            ui::step(format!("calling {} straight from its jar to record it", ui::bold(&hs.id)));
+            let seeds = seeds.as_ref().map(|s| ctx.root.join(s));
+            crate::jvmpack::oracle(&ctx, &exe, &hs, classpath, seeds.as_deref(), &out, samples.max(1))?
+        }
+    };
     if rec.mutates {
         bail!(
             "{} changes its arguments in place (seen while recording). A Rust port can only return a value, so it would drop those changes. Have the function return the new value instead, then scan again.",
@@ -275,7 +322,25 @@ pub fn port(root: &Path, id: Option<&str>, samples: usize) -> Result<PortOut> {
         sources: crate::state::verbatim(&text, &sources),
     };
     backend::hold_out(&dir.join("recordings.jsonl"), &ctx.holdout(&port))?;
-    let task = lang.scaffold(&ctx, &hs, &helpers, &port)?;
+    let mut task = lang.scaffold(&ctx, &hs, &helpers, &port)?;
+    if opts.use_crate.is_some() || opts.mixin.is_some() {
+        let abs = |p: &PathBuf| if p.is_absolute() { p.clone() } else { ctx.root.join(p) };
+        let mut info = ctx.state.jvm.get(&hs.id).cloned().unwrap_or_else(|| crate::jvmpack::JvmInfo {
+            class: hs.module.clone().unwrap_or_default(),
+            ..Default::default()
+        });
+        if let Some(m) = &opts.mixin {
+            let m = abs(m);
+            info.mixin = Some(util::forward_slashes(m.strip_prefix(&ctx.root).unwrap_or(&m)));
+        }
+        if let Some(c) = &opts.use_crate {
+            let c = abs(c);
+            info.use_crate = Some(util::forward_slashes(&c));
+            task.push_str(&crate::jvmpack::use_crate(&ctx.crate_dir(&port), &c)?);
+            fs::write(ctx.crate_dir(&port).join("TASK.md"), &task)?;
+        }
+        ctx.state.jvm.insert(hs.id.clone(), info);
+    }
     ctx.state.ports.insert(port.id.clone(), port);
     ctx.save()?;
     Ok(PortOut {

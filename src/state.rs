@@ -32,6 +32,9 @@ pub struct State {
     pub hotspots: Vec<Hotspot>,
     pub ports: BTreeMap<String, Port>,
     pub bench: Option<BenchResult>,
+    /// Java scanned from recordings: the runtime class and name, the mod and crate of each method, by id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub jvm: BTreeMap<String, crate::jvmpack::JvmInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

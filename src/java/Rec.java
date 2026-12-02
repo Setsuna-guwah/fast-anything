@@ -1,7 +1,7 @@
 /*PACKAGE*/
 // fast-anything: records calls to /*ID*/ for one run. Generated; removed when the run ends.
-final class FastAnythingRec {
-    static boolean inside;
+public final class FastAnythingRec {
+    public static boolean inside;
     static final int LIMIT = Integer.parseInt(System.getenv().getOrDefault("FAST_ANYTHING_RECORD_LIMIT", "500"));
     static final java.util.Random RNG = new java.util.Random(0xFA57);
     static final java.util.List<String> kept = new java.util.ArrayList<>();
@@ -15,7 +15,7 @@ final class FastAnythingRec {
         Runtime.getRuntime().addShutdownHook(new Thread(FastAnythingRec::save));
     }
 
-    static synchronized Object record(Object[] args, java.util.function.Function<Object[], Object> f) {
+    public static synchronized Object record(Object[] args, java.util.function.Function<Object[], Object> f) {
         fn = f;
         inside = true;
         try {

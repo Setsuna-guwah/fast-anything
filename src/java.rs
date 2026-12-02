@@ -147,7 +147,7 @@ fn resolve_java(program: &str, root: &Path, min: u32) -> Result<String> {
     Ok(exe.to_string_lossy().into_owned())
 }
 
-fn tool(java: &str, name: &str) -> PathBuf {
+pub(crate) fn tool(java: &str, name: &str) -> PathBuf {
     Path::new(java).with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() })
 }
 
@@ -233,7 +233,7 @@ pub(crate) struct Method {
     pub module: Option<String>,
 }
 
-fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<Method>> {
+pub(crate) fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<Method>> {
     let script = ctx.fast.join("Describe.java");
     fs::write(&script, DESCRIBE)?;
     let list = ctx.fast.join("java-files.txt");
@@ -251,7 +251,7 @@ fn rel(ctx: &Ctx, p: &Path) -> String {
     util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
 }
 
-fn hotspot(ctx: &Ctx, m: &Method, total: f64, wall: f64, own: u64, incl: u64) -> Hotspot {
+pub(crate) fn hotspot(ctx: &Ctx, m: &Method, total: f64, wall: f64, own: u64, incl: u64) -> Hotspot {
     Hotspot {
         file: rel(ctx, &m.path),
         line: m.line,
@@ -613,6 +613,9 @@ pub(crate) fn declared_release(root: &Path) -> Option<u32> {
 }
 
 pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
+    if let Some(dir) = ctx.state.jvm.get(&port.id).and_then(|i| i.mixin.clone()) {
+        return crate::jvmpack::enable(ctx, port, hotspot_of(ctx, port)?, &ctx.root.join(dir));
+    }
     if let Some(release) = declared_release(&ctx.root).filter(|r| *r < MIN_RELEASE) {
         bail!(
             "the build compiles for Java {release}; the generated bridge needs release {MIN_RELEASE}+ (and a JDK 21+ to run)"
@@ -645,6 +648,10 @@ pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
 }
 
 pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
+    if let Some(dir) = ctx.state.jvm.get(&port.id).and_then(|i| i.mixin.clone()) {
+        let hs = ctx.state.hotspots.iter().find(|h| h.id == port.id);
+        return crate::jvmpack::disable(port, hs, &ctx.root.join(dir));
+    }
     let file = ctx.root.join(&port.file);
     let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
     fs::write(&file, native::strip_in_body(&text, "//", &port.id)).with_context(|| format!("writing {}", port.file))?;

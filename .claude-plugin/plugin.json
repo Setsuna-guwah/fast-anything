@@ -1,12 +1,12 @@
 {
   "name": "fast-anything",
-  "version": "1.5.0",
+  "version": "1.5.0-java21.1",
   "description": "Find the slow 5% of your app, port just that to Rust, and prove it still behaves the same.",
   "author": {
     "name": "EL4CTEO"
   },
-  "homepage": "https://github.com/EL4CTEO/fast-anything",
-  "repository": "https://github.com/EL4CTEO/fast-anything",
+  "homepage": "https://github.com/Setsuna-guwah/fast-anything",
+  "repository": "https://github.com/Setsuna-guwah/fast-anything",
   "license": "MIT OR Apache-2.0",
   "keywords": [
     "rust",

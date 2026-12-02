@@ -11,6 +11,7 @@ mod doctor;
 mod golang;
 mod hotspot;
 mod java;
+mod jvmpack;
 mod kotlin;
 mod languages;
 mod mcp;
@@ -91,8 +92,20 @@ enum Cmd {
         /// Say what the scan would profile and how (language, runtime, Android modules), without running the app
         #[arg(long)]
         explain: bool,
+        /// Java: rank methods from a recording you already have (.jfr, .sparkprofile) instead of running the app; repeat it
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["command", "android", "calibrate", "duration"])]
+        profile: Vec<PathBuf>,
+        /// With --profile or --method: a folder of Java sources; repeat it (the first folder with a class wins)
+        #[arg(long, value_name = "DIR")]
+        sources: Vec<PathBuf>,
+        /// With --profile: runtime method names to source names (Forge's srg-mojang.tsv, or two columns)
+        #[arg(long, value_name = "FILE")]
+        mappings: Option<PathBuf>,
+        /// Java: add this method (pkg.Class.method) to the scan even if no profile shows it; repeat it
+        #[arg(long, value_name = "METHOD", conflicts_with_all = ["command", "android"])]
+        method: Vec<String>,
         /// Program to profile and its arguments (optionally after --)
-        #[arg(trailing_var_arg = true, required_unless_present = "android")]
+        #[arg(trailing_var_arg = true, required_unless_present_any = ["android", "profile", "method"])]
         command: Vec<String>,
     },
     /// Record a function's real calls and set up its Rust crate (default: the top candidate)
@@ -107,6 +120,31 @@ enum Cmd {
         /// Real calls to record
         #[arg(long, default_value_t = 500)]
         samples: usize,
+        /// Java: import calls recorded elsewhere (by the recorder  fast-anything mixin  puts in a mod) instead of running the app
+        #[arg(long, value_name = "FILE", conflicts_with = "classpath")]
+        calls: Option<PathBuf>,
+        /// Java: record by calling the method straight from these jars (a classpath)
+        #[arg(long, value_name = "JARS")]
+        classpath: Option<String>,
+        /// With --classpath: argument lists to call it with, one JSON array per line (default: made up from the types)
+        #[arg(long, value_name = "FILE", requires = "classpath")]
+        seeds: Option<PathBuf>,
+        /// Java: have the port call this existing Rust crate (a folder with a Cargo.toml) instead of re-implementing it
+        #[arg(long, value_name = "DIR")]
+        use_crate: Option<PathBuf>,
+        /// Java: switch the port on through a Mixin in this Forge mod instead of editing the source
+        #[arg(long, value_name = "DIR")]
+        mixin: Option<PathBuf>,
+    },
+    /// Java: put a recorder for a method into a Forge mod (a Mixin), to record its calls on a real server
+    Mixin {
+        id: String,
+        /// The mod's folder (it has a *.mixins.json)
+        #[arg(long = "mod", value_name = "DIR")]
+        mod_dir: PathBuf,
+        /// Take the recorder out again
+        #[arg(long)]
+        remove: bool,
     },
     /// Build the Rust port and replay every recorded call against it
     Verify {
@@ -292,7 +330,7 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
         match &cmd {
             Cmd::Go { .. } | Cmd::Build | Cmd::Clean { .. } | Cmd::Mcp => {
                 bail!(
-                    "--json isn't supported for this command (supported: scan, port, verify, enable, disable, bench, import, report, status, doctor, languages)"
+                    "--json isn't supported for this command (supported: scan, port, mixin, verify, enable, disable, bench, import, report, status, doctor, languages)"
                 );
             }
             _ => ui::set_quiet(true),
@@ -327,6 +365,24 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 Ok(())
             }
         }
+        Cmd::Scan { profile, method, sources, mappings, .. } if !profile.is_empty() || !method.is_empty() => {
+            let opts = jvmpack::ScanOpts { profiles: profile, sources, mappings, methods: method };
+            let out = jvmpack::scan(root, &opts)?;
+            if json {
+                show::json(&show::scan_json(&out))
+            } else {
+                show::scan(&out);
+                Ok(())
+            }
+        }
+        Cmd::Mixin { id, mod_dir, remove } => {
+            let said = jvmpack::recorder(root, &id, &mod_dir, remove)?;
+            if json {
+                return show::json(&json!({ "id": id, "done": said }));
+            }
+            ui::ok(said);
+            Ok(())
+        }
         Cmd::Scan { command, duration, calibrate, .. } => {
             let out = pipeline::scan_with(root, command, duration, calibrate)?;
             if json {
@@ -336,8 +392,13 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Port { id, agent, attempts, samples } => {
-            let out = pipeline::port(root, id.as_deref(), samples)?;
+        Cmd::Port { id, agent, attempts, samples, calls, classpath, seeds, use_crate, mixin } => {
+            let from = match (calls, classpath) {
+                (Some(f), _) => pipeline::RecordFrom::Calls(f),
+                (None, Some(classpath)) => pipeline::RecordFrom::Jar { classpath, seeds },
+                (None, None) => pipeline::RecordFrom::App,
+            };
+            let out = pipeline::port_with(root, id.as_deref(), samples, pipeline::PortOpts { from, use_crate, mixin })?;
             if let Some(agent) = agent {
                 if !json {
                     show::port(&out, false);

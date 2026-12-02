@@ -4,13 +4,13 @@
 // FAST_ANYTHING_DISABLE=1 runs the Java version instead. Add --enable-native-access=ALL-UNNAMED to silence Java's notice.
 // The FFM API is reached through reflection: it is a preview API on Java 21, and this way the class compiles for any
 // release and runs on Java 21 without --enable-preview (and on 22+ unchanged).
-final class /*CLASS*/ {
+public final class /*CLASS*/ {
     static /*RET*/ type; // the original's return type, read back with reflection
     static final java.lang.reflect.Type TYPE;
     // every handle takes and returns Object, so the calls below are invokeExact
     static final java.lang.invoke.MethodHandle CALL, FREE, CONFINED, CLOSE, ALLOC, ALLOC_LAYOUT, COPY, GET_LONG, REINTERPRET, TO_ARRAY;
     static final Object JAVA_LONG, JAVA_BYTE;
-    static final boolean ON;
+    public static final boolean ON;
 
     static java.lang.invoke.MethodHandle handle(Class<?> c, String name, Class<?>... params) throws Exception {
         // this class's own lookup: reinterpret is caller-sensitive, which publicLookup() can't reach
@@ -35,8 +35,12 @@ final class /*CLASS*/ {
                 jlong = valueC.getField("JAVA_LONG").get(null);
                 jbyte = valueC.getField("JAVA_BYTE").get(null);
                 Object linker = linkerC.getMethod("nativeLinker").invoke(null);
+                // FAST_ANYTHING_LIB_DIR: where the port's library is on a machine other than the one that built it
+                var path = java.nio.file.Path.of(/*LIB*/);
+                String dir = System.getenv("FAST_ANYTHING_LIB_DIR");
+                if (dir != null) path = java.nio.file.Path.of(dir).resolve(path.getFileName());
                 Object lib = lookupC.getMethod("libraryLookup", java.nio.file.Path.class, arenaC)
-                    .invoke(null, java.nio.file.Path.of(/*LIB*/), arenaC.getMethod("global").invoke(null));
+                    .invoke(null, path, arenaC.getMethod("global").invoke(null));
                 var find = lookupC.getMethod("find", String.class);
                 var downcall = linkerC.getMethod("downcallHandle", segC, descC, optC.arrayType());
                 Object[] callArgs = (Object[]) java.lang.reflect.Array.newInstance(layoutC, 3);
@@ -78,7 +82,7 @@ final class /*CLASS*/ {
         ON = c != null;
     }
 
-    static Object call(Object[] args) {
+    public static Object call(Object[] args) {
         byte[] in = Json.enc(args).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
             Object arena = (Object) CONFINED.invokeExact();

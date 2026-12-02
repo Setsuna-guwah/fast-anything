@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.0-java21.1
+
+A fork of 1.5.0 for Java 21 and for Java that fast-anything doesn't launch itself (a modded Forge server).
+
+- **Java 21**: the bridge reaches the FFM API through reflection, so Maven, Gradle and Kotlin apps run on JDK 21 with
+  no `--enable-preview`, and builds may target release 16+ (Forge mods built for 17 work). `java App.java` still
+  needs 22 (multi-file source launch).
+- **`scan --profile FILE --sources DIR [--mappings TSV]`**: rank methods from a recording you already have
+  (`.jfr`, streamed, so multi-gigabyte files work; `.sparkprofile`), against source folders, turning SRG runtime
+  names into the sources' names. `--method pkg.Class.method` adds a method no profile shows. Overloads get `:line`
+  in their id.
+- **`port --classpath JARS [--seeds FILE]`**: record a static method by calling it straight from its jar.
+- **`fast-anything mixin ID --mod DIR`** and **`port --calls FILE --mixin DIR`**: record calls on a real Forge server
+  through a generated recorder Mixin, then switch the port on through a Mixin in that mod (`enable`/`disable`).
+  `FAST_ANYTHING_LIB_DIR` points the bridge at the library on another machine.
+- **`port --use-crate DIR`**: the port calls an existing Rust crate, so `verify` checks that crate against the Java
+  original (Ferrocraft's own Rust against vanilla).
+
 ## 1.5.0
 
 PowerShell, and a roadmap for the languages people asked for (#193).
