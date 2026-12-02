@@ -703,10 +703,13 @@ fn write_class(m: &Mod, package: &str, name: &str, text: &str) -> Result<PathBuf
 }
 
 fn remove_class(m: &Mod, package: &str, name: &str) -> Result<()> {
-    let file = m.src.join(package.replace('.', "/")).join(format!("{name}.java"));
+    let dir = m.src.join(package.replace('.', "/"));
+    let file = dir.join(format!("{name}.java"));
     if file.exists() {
         fs::remove_file(file)?;
     }
+    // the helper package exists only for fast-anything: leave no empty folder behind (fails, harmlessly, if not empty)
+    let _ = fs::remove_dir(&dir);
     Ok(())
 }
 
