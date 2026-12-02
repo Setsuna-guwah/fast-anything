@@ -94,8 +94,8 @@ It ports the outermost loop it can, so the app crosses into Rust once instead of
 | Python 3.10+ | `python app.py` (PyO3) |
 | JavaScript / TypeScript | `node` 22+, `bun`, `deno run -A` (napi-rs) |
 | Ruby 3.3+ | `ruby app.rb` |
-| Java 22+ | `java App.java`, Maven, Gradle |
-| Kotlin/JVM | Gradle, `src/main/kotlin`, JDK 22+ |
+| Java 21+ | Maven, Gradle (JDK 21+); `java App.java` (JDK 22+) |
+| Kotlin/JVM | Gradle, `src/main/kotlin`, JDK 21+ |
 | Go 1.22+ | `go run .` |
 | PHP 8.1+ | `php app.php` (FFI extension) |
 | C / C++ | gcc, clang, icx/icpx |

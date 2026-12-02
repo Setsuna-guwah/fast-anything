@@ -1,6 +1,7 @@
-//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22).
-//! Profiled with Java Flight Recorder, read with javac's own parser, and bridged to the port with
-//! the Foreign Function & Memory API: nothing to install beyond a JDK 22+.
+//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22), or through
+//! Maven or Gradle (Java 21+). Profiled with Java Flight Recorder, read with javac's own parser, and
+//! bridged to the port with the Foreign Function & Memory API, reached through reflection so it works
+//! on Java 21 (where FFM is a preview API) without --enable-preview.
 
 use crate::backend::{self, Profile, Recording};
 use crate::hotspot::{Hotspot, Param};
@@ -96,9 +97,9 @@ pub(crate) fn build_java(root: &Path) -> Result<String> {
     match std::env::var_os("JAVA_HOME").filter(|h| !h.is_empty()) {
         Some(home) => {
             let java = Path::new(&home).join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
-            resolve_java(&java.to_string_lossy(), root)
+            resolve_java(&java.to_string_lossy(), root, MIN_BUILD)
         }
-        None => resolve_java("java", root),
+        None => resolve_java("java", root, MIN_BUILD),
     }
 }
 
@@ -108,11 +109,19 @@ pub fn resolve(program: &str, root: &Path) -> Result<String> {
             build_java(root)?;
             build_tool(program, root)
         }
-        _ => resolve_java(program, root),
+        _ => resolve_java(program, root, MIN_SOURCE),
     }
 }
 
-fn resolve_java(program: &str, root: &Path) -> Result<String> {
+/// The oldest JDK that runs a Maven or Gradle app: the bridge reaches FFM through reflection, which
+/// Java 21 allows without --enable-preview.
+pub(crate) const MIN_BUILD: u32 = 21;
+/// The oldest JDK that runs  java App.java : launching a multi-file source program needs Java 22.
+const MIN_SOURCE: u32 = 22;
+/// The oldest release a build may compile for: the generated classes use pattern matching for instanceof.
+pub(crate) const MIN_RELEASE: u32 = 16;
+
+fn resolve_java(program: &str, root: &Path, min: u32) -> Result<String> {
     let prog = if program.contains(['/', '\\']) { root.join(program) } else { PathBuf::from(program) };
     let out = output(Command::new(&prog).args(["-XshowSettings:properties", "-version"]).current_dir(root), "java")?;
     let text = combined(&out);
@@ -124,8 +133,15 @@ fn resolve_java(program: &str, root: &Path) -> Result<String> {
     let home = prop("java.home").context("couldn't read java.home from java -XshowSettings")?;
     let version: u32 = prop("java.specification.version").and_then(|v| v.parse().ok()).unwrap_or(0);
     ensure!(
-        version >= 22,
-        "Java 22 or newer is needed (found {version}): it runs multi-file source programs and has the FFM API"
+        version >= min,
+        "{}",
+        if min == MIN_SOURCE && version >= MIN_BUILD {
+            format!(
+                "java App.java needs Java 22 or newer (found {version}): it runs multi-file source programs. On Java 21, run the app through Maven or Gradle"
+            )
+        } else {
+            format!("Java {min} or newer is needed (found {version}): the Rust bridge uses the FFM API")
+        }
     );
     let exe = Path::new(&home).join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
     Ok(exe.to_string_lossy().into_owned())
@@ -597,9 +613,9 @@ pub(crate) fn declared_release(root: &Path) -> Option<u32> {
 }
 
 pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    if let Some(release) = declared_release(&ctx.root).filter(|r| *r < 22) {
+    if let Some(release) = declared_release(&ctx.root).filter(|r| *r < MIN_RELEASE) {
         bail!(
-            "the build compiles for Java {release}; the Rust bridge uses the FFM API from Java 22. Raise the release to 22+ (or run the app as  java App.java)"
+            "the build compiles for Java {release}; the generated bridge needs release {MIN_RELEASE}+ (and a JDK 21+ to run)"
         );
     }
     let hs = hotspot_of(ctx, port)?;
@@ -662,6 +678,22 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Compiles the .java files in `dir` and returns the command that runs Check: on Java 21,
+    ///  java Check.java  can't see a second source file next to it.
+    fn check_command(dir: &Path) -> Command {
+        let files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "java"))
+            .collect();
+        let javac = Command::new("javac").arg("-d").arg(dir).args(&files).output().unwrap();
+        assert!(javac.status.success(), "{}", String::from_utf8_lossy(&javac.stderr));
+        let mut cmd = Command::new("java");
+        cmd.args(["-cp", "."]).arg("Check");
+        cmd
+    }
+
     #[test]
     fn the_recorder_adds_edge_cases() {
         use serde_json::json;
@@ -692,8 +724,7 @@ mod tests {
         "#;
         fs::write(dir.join("Check.java"), check).unwrap();
         let out = dir.join("rec.jsonl");
-        let run = Command::new("java")
-            .arg("Check.java")
+        let run = check_command(&dir)
             .current_dir(&dir)
             .env("FAST_ANYTHING_RECORD_OUT", &out)
             .env("FAST_ANYTHING_RECORD_META", dir.join("meta.json"))
@@ -753,8 +784,7 @@ mod tests {
         "#;
         fs::write(dir.join("Check.java"), check).unwrap();
         let out = dir.join("rec.jsonl");
-        let run = Command::new("java")
-            .arg("Check.java")
+        let run = check_command(&dir)
             .current_dir(&dir)
             .env("FAST_ANYTHING_RECORD_OUT", &out)
             .env("FAST_ANYTHING_RECORD_META", dir.join("meta.json"))

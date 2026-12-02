@@ -37,7 +37,7 @@ fn minimum(name: &str) -> &'static [u32] {
         "python" => &[3, 10],
         "node" => &[22],
         "ruby" => &[3, 3],
-        "java" => &[22],
+        "java" => &[21],
         "go" => &[1, 22],
         "php" => &[8, 1],
         "dotnet" => &[8],
@@ -129,7 +129,12 @@ pub fn check() -> Report {
             need: "for Ruby apps (3.3+)",
             hint: "https://ruby-lang.org",
         },
-        Check { name: "java", found: java(), need: "for Java apps (22+)", hint: "https://adoptium.net" },
+        Check {
+            name: "java",
+            found: java(),
+            need: "for Java apps (21+; 22+ for java App.java)",
+            hint: "https://adoptium.net",
+        },
         Check {
             name: "go",
             found: version("go", &["version"]),
@@ -265,7 +270,7 @@ mod tests {
         assert_eq!(problem("clang", "Debian clang version 14.0.6"), None, "no minimum");
         assert!(
             problem("java", "openjdk version \"17.0.10\" 2024-01-16 (JAVA_HOME)")
-                .is_some_and(|p| p.contains("too old, 22")),
+                .is_some_and(|p| p.contains("too old, 21")),
             "a JDK found through JAVA_HOME"
         );
         assert!(problem("java", "java version \"1.8.0_391\" (JAVA_HOME)").is_some_and(|p| p.contains("too old")));

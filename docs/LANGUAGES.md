@@ -9,7 +9,7 @@
 | Python 3.10+ | `python app.py` | PyO3 extension module |
 | JavaScript / TypeScript | `node app.ts` (22+), `bun`, `deno run -A` | napi-rs addon |
 | Ruby 3.3+ | `ruby app.rb` | C entry point through Fiddle |
-| Java 22+ | `java App.java`, Maven, Gradle | C entry point through the FFM API |
+| Java 21+ | Maven, Gradle (JDK 21+); `java App.java` (JDK 22+) | C entry point through the FFM API, reached through reflection (no `--enable-preview` on 21) |
 | Kotlin/JVM | Gradle, `src/main/kotlin` | C entry point through the FFM API |
 | Go 1.22+ | `go run .` | C entry point (cgo, or syscall on Windows) |
 | PHP 8.1+ | `php app.php` | C entry point through the FFI extension |

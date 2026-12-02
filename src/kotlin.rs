@@ -932,9 +932,10 @@ fn hotspot_of<'a>(ctx: &'a Ctx, port: &Port) -> Result<&'a Hotspot> {
 }
 
 pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    if let Some(release) = java::declared_release(&ctx.root).filter(|r| *r < 22) {
+    if let Some(release) = java::declared_release(&ctx.root).filter(|r| *r < java::MIN_RELEASE) {
         bail!(
-            "the build compiles for Java {release}; the Rust bridge uses the FFM API from Java 22. Raise the JVM toolchain to 22+"
+            "the build compiles for Java {release}; the generated bridge needs release {}+ (and a JDK 21+ to run). Raise the JVM toolchain",
+            java::MIN_RELEASE
         );
     }
     let hs = hotspot_of(ctx, port)?;
