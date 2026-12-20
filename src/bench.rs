@@ -111,6 +111,9 @@ pub struct BenchResult {
     pub speedup: f64,
     pub speedup_q1: f64,
     pub speedup_q3: f64,
+    /// Percentile bootstrap interval for the median original / enabled wall-time ratio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speedup_ci95: Option<[f64; 2]>,
     /// The original against itself in each round, in %: how much the app varies on its own.
     pub aa: Spread,
     /// Per-round wall seconds: original, original control, enabled ports.
@@ -203,6 +206,10 @@ fn registry_value(text: &str) -> Option<String> {
 }
 
 impl BenchResult {
+    pub fn interval_note(&self) -> Option<String> {
+        self.speedup_ci95.map(|[lo, hi]| format!("95% bootstrap CI for original / enabled time {lo:.3}x to {hi:.3}x"))
+    }
+
     /// "CPU time 95×", or how much more CPU time the Rust ports take.
     pub fn cpu_note(&self) -> Option<String> {
         self.cpu_speedup.map(|x| {
@@ -423,13 +430,36 @@ fn order(round: usize) -> [Side; 3] {
     sides
 }
 
+/// Adapted from upstream v3 fa-stats. Resample whole pairs so drift cancels
+/// just as it does in the reported median. Small runs lack enough distinct rounds.
+fn paired_interval(ratios: &[f64]) -> Option<[f64; 2]> {
+    if ratios.len() < 5 || ratios.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+        return None;
+    }
+    const N: usize = 2000;
+    let mut rng = fastrand::Rng::with_seed(42);
+    let mut sample = vec![0.0; ratios.len()];
+    let mut medians = Vec::with_capacity(N);
+    let n = sample.len();
+    for _ in 0..N {
+        for x in &mut sample {
+            *x = ratios[rng.usize(..n)];
+        }
+        sample.sort_unstable_by(f64::total_cmp);
+        medians.push(sample[(n - 1) / 2].midpoint(sample[n / 2]));
+    }
+    medians.sort_unstable_by(f64::total_cmp);
+    Some([medians[N / 40 - 1], medians[N * 39 / 40 - 1]])
+}
+
 /// Wall and CPU times per round (indexed by Side) into the numbers bench reports.
 fn summarize(wall: &[[f64; 3]], cpu: &[[Option<f64>; 3]]) -> BenchResult {
     let (o, c, r) = (Side::Original as usize, Side::Control as usize, Side::Rust as usize);
     let column = |i: usize| wall.iter().map(|w| w[i]).collect::<Vec<_>>();
     let change = |i: usize| wall.iter().map(|w| (w[i] / w[o] - 1.0) * 100.0).collect::<Vec<_>>();
     let (aa, rust) = (Spread::of(&change(c)), Spread::of(&change(r)));
-    let ratio = Spread::of(&wall.iter().map(|w| w[o] / w[r]).collect::<Vec<_>>());
+    let ratios = wall.iter().map(|w| w[o] / w[r]).collect::<Vec<_>>();
+    let ratio = Spread::of(&ratios);
     let cpu_column = |i: usize| cpu.iter().map(|c| c[i]).collect::<Option<Vec<f64>>>();
     let (cpu_before, cpu_after) = (cpu_column(o), cpu_column(r));
     let cpu_speedup = match (&cpu_before, &cpu_after) {
@@ -444,6 +474,7 @@ fn summarize(wall: &[[f64; 3]], cpu: &[[Option<f64>; 3]]) -> BenchResult {
         speedup: ratio.median,
         speedup_q1: ratio.q1,
         speedup_q3: ratio.q3,
+        speedup_ci95: paired_interval(&ratios),
         aa,
         change_pct: Some(rust),
         verdict: Some(verdict(&aa, &rust)),
@@ -579,6 +610,20 @@ mod tests {
         assert_eq!(order(1), [Control, Rust, Original]);
         assert_eq!(order(2), [Rust, Original, Control]);
         assert_eq!(order(3), order(0));
+    }
+
+    #[test]
+    fn interval_preserves_pairs_and_old_reports() {
+        let wall = [[2., 2., 1.], [4., 4., 2.], [8., 8., 4.], [16., 16., 8.], [32., 32., 16.]];
+        let b = summarize(&wall, &[]);
+        assert_eq!(b.speedup_ci95, Some([2., 2.]));
+        let noisy = [0.7, 0.8, 1., 1.2, 1.3, 1.4];
+        let [lo, hi] = paired_interval(&noisy).unwrap();
+        assert!(lo < 1. && hi > 1.);
+        assert_eq!(paired_interval(&noisy), Some([lo, hi]));
+        assert_eq!(paired_interval(&noisy[..4]), None);
+        assert_eq!(paired_interval(&[f64::NAN; 5]), None);
+        assert!(serde_json::from_str::<BenchResult>("{}").unwrap().interval_note().is_none());
     }
 
     #[test]

@@ -709,7 +709,9 @@ fn remove_class(m: &Mod, package: &str, name: &str) -> Result<()> {
         fs::remove_file(file)?;
     }
     // the helper package exists only for fast-anything: leave no empty folder behind (fails, harmlessly, if not empty)
-    let _ = fs::remove_dir(&dir);
+    if package != m.package {
+        let _ = fs::remove_dir(&dir);
+    }
     Ok(())
 }
 
@@ -727,6 +729,14 @@ fn register(m: &Mod, class: &str, on: bool) -> Result<()> {
         let empty = text[open..].trim_start().starts_with(']');
         format!("{}\n    {entry}{}{}", &text[..open], if empty { "\n  " } else { "," }, &text[open..])
     } else {
+        // Undo the extra indentation inserted into an initially empty list.
+        let only = format!("[\n    {entry}\n  ");
+        if let Some((before, after)) = text.split_once(&only)
+            && after.trim_start().starts_with(']')
+        {
+            fs::write(&m.config, format!("{before}[{after}"))?;
+            return Ok(());
+        }
         let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
         let Some(i) = lines.iter().position(|l| l.trim().trim_end_matches(',') == entry) else {
             ensure!(
@@ -1056,6 +1066,15 @@ mod tests {
         let m = find_mod(&dir).unwrap();
         assert_eq!(m.src, dir.join("src"));
         assert_eq!(helper_package(&m), "sr.perf.fastanything");
+        let empty = r#"{"package":"sr.perf.mixin","mixins":[]}"#;
+        fs::write(&m.config, empty).unwrap();
+        write_class(&m, &m.package, "Only", "// generated").unwrap();
+        register(&m, "Only", true).unwrap();
+        remove_class(&m, &m.package, "Only").unwrap();
+        register(&m, "Only", false).unwrap();
+        assert_eq!(fs::read_to_string(&m.config).unwrap(), empty);
+        assert!(find_mod(&dir).is_ok());
+        fs::write(&m.config, original).unwrap();
         register(&m, "FastAnythingPort_x", true).unwrap();
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&m.config).unwrap()).unwrap();
         assert_eq!(v["mixins"], serde_json::json!(["FastAnythingPort_x", "A", "B"]));

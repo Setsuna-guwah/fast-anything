@@ -287,7 +287,7 @@ pub fn port(root: &Path, id: Option<&str>, samples: usize) -> Result<PortOut> {
 
 pub fn port_with(root: &Path, id: Option<&str>, samples: usize, opts: PortOpts) -> Result<PortOut> {
     let mut ctx = Ctx::open(root)?;
-    let exe = ctx.runtime()?.to_string();
+    let exe = ctx.port_runtime()?.to_string();
     let lang = ctx.state.lang;
     let hs = pick(&ctx.state.hotspots, id)?.clone();
     if !hs.portable() {

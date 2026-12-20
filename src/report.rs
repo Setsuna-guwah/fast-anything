@@ -198,6 +198,9 @@ pub fn markdown(project: &str, b: &BenchResult, s: &State, on_device: &[Evidence
         secs(b.before.median),
         secs(b.after.median),
     );
+    if let Some(note) = b.interval_note() {
+        md.push_str(&format!("- {note}\n"));
+    }
     if let (Some(before), Some(after), Some(cpu)) = (&b.cpu_before, &b.cpu_after, b.cpu_note()) {
         md.push_str(&format!(
             "- {cpu}: **{}** → **{}** (user + system, the app and the processes it waits for)\n",

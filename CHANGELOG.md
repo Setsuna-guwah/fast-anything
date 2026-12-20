@@ -2,7 +2,11 @@
 
 ## 1.8.2-java21.1
 
-Merge upstream 1.8.2 while retaining Java 21, offline profiles, JAR replay and Forge Mixins.
+- Merge upstream 1.8.2 while retaining Java 21, offline profiles, JAR replay and Forge Mixins.
+- Keep offline scans usable for JAR recording and verification. Preserve empty Mixin source packages on removal.
+- Backport Kotlin I/O and clock detection from upstream 3.1.
+- Bench and report show a 95% bootstrap interval for the median paired speedup with at least five rounds.
+  JSON includes speedup_ci95. The interval is informational and leaves the existing A/A verdict unchanged.
 
 ## 1.5.0-java21.1
 

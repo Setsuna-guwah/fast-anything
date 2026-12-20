@@ -221,7 +221,22 @@ pub struct Ctx {
     pub state: State,
 }
 
+impl State {
+    pub fn offline_jvm(&self) -> bool {
+        self.command.is_empty() && self.lang == Lang::Java && !self.jvm.is_empty()
+    }
+}
+
 impl Ctx {
+    /// Recording and building can use a JDK without a launch command. Bench still needs runtime().
+    pub fn port_runtime(&self) -> Result<&str> {
+        if self.state.offline_jvm() {
+            self.state.runtime.as_deref().context("offline Java scan has no JDK")
+        } else {
+            self.runtime()
+        }
+    }
+
     /// The original changed since the port recorded it: its recorded calls and its Rust may be out of date.
     pub fn stale(&self, port: &Port) -> bool {
         let Ok(text) = fs::read_to_string(self.root.join(&port.file)) else { return false };
@@ -283,6 +298,10 @@ impl Ctx {
     /// The interpreter or compiler of the last scan. A state without the command of that scan counts as no
     /// scan: the commands that run the app again slice it.
     pub fn runtime(&self) -> Result<&str> {
+        ensure!(
+            !self.state.offline_jvm(),
+            "offline Java scans have no launch command. Scan a runnable app to benchmark it"
+        );
         self.state
             .runtime
             .as_deref()
@@ -394,6 +413,19 @@ mod tests {
         assert_eq!(Ctx::open(&root2).unwrap().runtime().unwrap(), "python");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn offline_scan_can_port_but_cannot_launch() {
+        let root = project_with_state("offline", br#"{"version":1,"runtime":"java","jvm":{"App.mix":{}}}"#);
+        let mut ctx = Ctx::open(&root).unwrap();
+        assert!(ctx.port_runtime().is_err());
+        ctx.state.lang = Lang::Java;
+        ctx.save().unwrap();
+        let ctx = Ctx::open(&root).unwrap();
+        assert_eq!(ctx.port_runtime().unwrap(), "java");
+        assert!(ctx.state.lang.bench_command(&ctx).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

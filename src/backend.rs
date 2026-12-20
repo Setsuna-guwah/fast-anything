@@ -516,7 +516,7 @@ fn compiler_errors(log: &str) -> String {
 /// Release-build a port into .fast/lib. Ok(Err(log)) when it doesn't compile.
 /// Every port shares one target dir, so dependencies compile once per project.
 pub fn build(ctx: &Ctx, port: &Port) -> Result<std::result::Result<PathBuf, String>> {
-    let exe = ctx.runtime()?;
+    let exe = ctx.port_runtime()?;
     let dir = ctx.crate_dir(port);
     ensure!(dir.join("Cargo.toml").exists(), "{} has no crate yet: run  fast-anything port {}", port.id, port.id);
     let target = ctx.fast.join("target");

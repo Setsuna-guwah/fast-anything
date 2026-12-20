@@ -303,6 +303,9 @@ pub fn bench(b: &BenchResult) {
     };
     let headline = bold(format!("{} {word}", times(x)));
     let mut detail = format!("median of {} rounds, {}–{}", b.runs, times(lo).trim_end_matches('×'), times(hi));
+    if let Some(note) = b.interval_note() {
+        detail.push_str(&format!("; {note}"));
+    }
     if let Some(cpu) = b.cpu_note() {
         detail.push_str(&format!("; {cpu}"));
     }
@@ -366,7 +369,7 @@ pub fn import(out: &ImportOut) {
 
 pub fn status(ctx: &Ctx) {
     let s = &ctx.state;
-    if s.command.is_empty() {
+    if s.command.is_empty() && !s.offline_jvm() {
         ui::line("  No scan yet.");
         next("fast-anything scan -- python your_app.py");
         return;
@@ -375,7 +378,11 @@ pub fn status(ctx: &Ctx) {
         Some(u) => format!("   without the profiler: {}", secs(u)),
         None => String::new(),
     };
-    ui::line(format!("  app: {}   profiled run: {}{alone}", bold(s.command.join(" ")), secs(s.wall)));
+    if s.offline_jvm() {
+        ui::line(format!("  Offline Java scan, {} methods", s.hotspots.len()));
+    } else {
+        ui::line(format!("  app: {}   profiled run: {}{alone}", bold(s.command.join(" ")), secs(s.wall)));
+    }
     if s.ports.is_empty() {
         ui::line("  Nothing ported yet.");
         if let Some(h) = s.hotspots.iter().find(|h| h.worth_it()) {
@@ -479,7 +486,7 @@ pub fn status_json(ctx: &Ctx) -> Value {
             (id.clone(), v)
         })
         .collect();
-    let lang = (!s.command.is_empty()).then_some(s.lang);
+    let lang = (!s.command.is_empty() || s.offline_jvm()).then_some(s.lang);
     json!({
         "command": s.command,
         "lang": lang,

@@ -505,8 +505,18 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
             if json {
                 return show::json(&json!({ "enabled": id }));
             }
-            ui::ok(format!("{} now runs in Rust", ui::bold(&id)));
-            show::next("fast-anything bench");
+            let ctx = state::Ctx::open(root)?;
+            if let Some(dir) = ctx.state.jvm.get(&id).and_then(|info| info.mixin.as_deref()) {
+                ui::ok(format!(
+                    "Generated the Mixin for {}. Rebuild the mod in {dir} and test it on the server.",
+                    ui::bold(&id)
+                ));
+            } else {
+                ui::ok(format!("{} now runs in Rust", ui::bold(&id)));
+                if !ctx.state.offline_jvm() {
+                    show::next("fast-anything bench");
+                }
+            }
             Ok(())
         }
         Cmd::Disable { all: true, .. } => {
