@@ -50,12 +50,15 @@ pub fn scan(s: &ScanOut) {
         ui::line(format!("  {}", dim(overhead_line(s))));
     }
     ui::line("");
+    scan_evidence(s);
     if s.hotspots.is_empty() {
-        ui::line("  No functions from your own code showed up. Is the app doing its work in a library?");
+        if s.call_paths.is_empty() {
+            ui::line("  No functions from your own code showed up. Is the app doing its work in a library?");
+            ui::line(format!("  {}", dim(crate::pipeline::no_candidate_hint(0.0))));
+        }
         for n in &s.notes {
             ui::line(format!("  {}", yellow(format!("! {n}"))));
         }
-        ui::line(format!("  {}", dim(crate::pipeline::no_candidate_hint(0.0))));
         app_output(s);
         return;
     }
@@ -68,7 +71,7 @@ pub fn scan(s: &ScanOut) {
         } else if h.portable() && h.share >= crate::hotspot::WORTH_IT {
             dim("· time is in callees/I/O")
         } else if h.portable() {
-            dim("· too small to matter")
+            dim("· below Rust port threshold")
         } else {
             dim(format!("✗ {}", h.blockers[0]))
         };
@@ -103,8 +106,52 @@ pub fn scan(s: &ScanOut) {
             ui::line(
                 "  Nothing portable takes a real share of the run yet. The ✗ reasons above say what's in the way.",
             );
-            ui::line(format!("  {}", dim(crate::pipeline::no_candidate_hint(top))));
+            if s.call_paths.is_empty() {
+                ui::line(format!("  {}", dim(crate::pipeline::no_candidate_hint(top))));
+            }
         }
+    }
+}
+
+fn scan_evidence(s: &ScanOut) {
+    for paths in &s.call_paths {
+        ui::line(format!("  {} ({}, {:.0} total)", bold("Distributed work by caller"), paths.unit, paths.total_weight));
+        if paths.callers.is_empty() {
+            ui::line("    No caller in scope had two or more observed branches.");
+        }
+        for row in paths.callers.iter().take(5) {
+            ui::line(format!(
+                "    {:>5.1}%  {}  ({} branches)",
+                row.descendant_share * 100.0,
+                row.method,
+                row.branches.len()
+            ));
+            for branch in row.branches.iter().take(4) {
+                ui::line(format!("           {:>5.1}%  {}", branch.share * 100.0, branch.method));
+            }
+        }
+        ui::line("    Ranked by share outside each caller's largest branch. Nested caller rows can overlap.");
+        ui::line("    Trace these branches for repeated work, then measure operations per frame or tick.");
+        ui::line("    Use frame/tick timings and wait or GPU measurements to check stalls.");
+        ui::line("");
+    }
+    if !s.operation_counts.is_empty() {
+        ui::line(bold("Measured operation counts (supplied separately)"));
+        for comparison in &s.operation_counts {
+            let c = &comparison.count;
+            ui::line(format!(
+                "    {} per {}: {:.2} -> {:.2} ({} / {} -> {} / {})",
+                c.operation,
+                c.work_unit,
+                comparison.baseline_per_unit,
+                comparison.candidate_per_unit,
+                c.baseline.operations,
+                c.baseline.work_units,
+                c.candidate.operations,
+                c.candidate.work_units,
+            ));
+        }
+        ui::line("");
     }
 }
 
@@ -450,7 +497,7 @@ pub fn scan_json(s: &ScanOut) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut out = json!({
         "command": s.command,
         "wall_seconds": s.wall,
         "hotspots": hotspots,
@@ -458,7 +505,14 @@ pub fn scan_json(s: &ScanOut) -> Value {
         "app_output": s.app_output,
         "unprofiled_seconds": s.unprofiled,
         "profiler_overhead": s.overhead(),
-    })
+    });
+    if !s.call_paths.is_empty() {
+        out["call_paths"] = json!(&s.call_paths);
+    }
+    if !s.operation_counts.is_empty() {
+        out["operation_counts"] = json!(&s.operation_counts);
+    }
+    out
 }
 
 pub fn verify_json(id: &str, v: &Verify) -> Value {
@@ -572,6 +626,8 @@ mod tests {
             notes: vec!["note".into()],
             app_output: Some(PathBuf::from(".fast/app.log")),
             unprofiled: Some(1.25),
+            call_paths: Vec::new(),
+            operation_counts: Vec::new(),
         };
         let parsed = parse(scan_json(&scan));
         assert_eq!(parsed["app_output"], ".fast/app.log");

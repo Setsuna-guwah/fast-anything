@@ -11,10 +11,10 @@ The `fast-anything` CLI measures, records, builds, checks and swaps. You write t
 ## Loop
 
 1. **Scan**: `fast-anything scan -- python app.py`, using the command the user runs their app with
-   (a representative workload, not the test suite). Pick the top function marked "port it".
-   Skip anything under 2% of the run: porting it can't make a visible difference. A row marked
-   "time is in callees/I/O" has a high total but under 2% self time: the run waits on a database,
-   the network or a library, which a port can't speed up.
+   (a representative workload, not the test suite). Follow the execution path for the slow frame, tick,
+   or request. When cost is spread across methods or a caller spends its time in callees, look for
+   duplicate work, repeated submissions, and state that could be reused or batched. The 2% threshold
+   applies to Rust port suggestions. Pick a function marked "port it" when a local speedup fits the workload.
 2. **Port**: `fast-anything port <id>`. It re-runs the app, records up to 500 real calls, and creates
    `.fast/ports/<id>/` with a stub and a `TASK.md`. Read TASK.md fully: it names the editable file and can
    contain real argument and return values from the workload. If the workload has sensitive data, record with a
@@ -34,12 +34,24 @@ The `fast-anything` CLI measures, records, builds, checks and swaps. You write t
 This build runs on **JDK 21+** (Maven, Gradle, Kotlin; `java App.java` needs 22+) with no `--enable-preview`.
 For code fast-anything can't start, such as a Forge server:
 
+Check `fast-anything scan --help` for `--operation-counts`. If the installed CLI predates this option,
+run `cargo run --locked --manifest-path PATH/TO/fast-anything/Cargo.toml -- scan ...` from the project
+you're profiling, using an updated fork checkout.
+
 1. **Scan from a recording you already have**:
    `fast-anything scan --profile server.jfr --sources DIR [--sources DIR...] [--mappings srg-mojang.tsv]`.
    It takes `.jfr` (streamed, so multi-GB files are fine) and `.sparkprofile`. Pass the folders in the order
    the runtime loads them (Forge-patched classes before vanilla); the first folder with a class wins.
    `--mappings` turns SRG names (`m_14019_`) into the names in decompiled sources. It never touches the server.
    Add a method no profile shows with `--method pkg.Class.method`. Overloads get `:line` in their id.
+   Read **Distributed work by caller** first. Open the caller and its branches in source, trace shared
+   operations across them, and check where inputs or state change. Try eliminating duplicate work,
+   hoisting invariant work, or batching before choosing a Rust port. Omit `--sources` for a wider call-path
+   scan. JFR execution samples indicate where threads were sampled. Check synchronization, frame/tick
+   latency, and GPU stalls with measurements suited to each.
+   For an architectural change, count the operation over equivalent work before and after.
+   Pass those measurements with `--operation-counts FILE` to show operations per frame or tick beside
+   the sample shares. Report both the operation rate and end-to-end timing.
 2. **Record calls** (pick one):
    - Straight from the jar, no app: `fast-anything port <id> --classpath JARS [--seeds args.jsonl]`
      (made-up arguments from the types when no seeds; edge cases are derived either way).

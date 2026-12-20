@@ -41,6 +41,8 @@ pub struct Profile {
     /// What the scan should tell the user besides the ranking.
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(skip)]
+    pub call_paths: Vec<crate::call_paths::CallPaths>,
     /// What the app printed while it was profiled (stdout, then stderr).
     #[serde(skip)]
     pub output: String,

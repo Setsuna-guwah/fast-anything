@@ -197,7 +197,11 @@ fn call(params: &Value, default_root: &Path) -> Result<Value> {
                                   "blockers": h.blockers, "warnings": h.warnings, "file": h.file, "line": h.line })
                 })
                 .collect();
-            json!({ "wall_seconds": scan.wall, "unprofiled_seconds": scan.unprofiled, "profiler_overhead": scan.overhead(), "hotspots": top, "notes": scan.notes })
+            let mut out = json!({ "wall_seconds": scan.wall, "unprofiled_seconds": scan.unprofiled, "profiler_overhead": scan.overhead(), "hotspots": top, "notes": scan.notes });
+            if !scan.call_paths.is_empty() {
+                out["call_paths"] = json!(scan.call_paths);
+            }
+            out
         }
         "fast_port" => {
             let samples = count(args, "samples")?.unwrap_or(500);

@@ -356,7 +356,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&run) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, call_paths: Vec::new(), output: combined(&run) })
 }
 
 /// The function as the file has it now (lines move when another port is switched on).

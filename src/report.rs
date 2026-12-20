@@ -542,7 +542,7 @@ mod tests {
             "| 2 | `fuzzy.lev` | 81.0% | 51.0% | 1,250,000 | ported and enabled |",
             "| 3 | `fuzzy.cost` | 30.0% | 30.0% | 9,000,000 | covered by fuzzy.lev |",
             "| 4 | `fuzzy.norm` | 5.0% | 5.0% | 2,000 | portable, not ported |",
-            "| 5 | `fuzzy.tiny` | 0.4% | 0.4% | 10 | too small to matter (0.4% of the run, 2% needed) |",
+            "| 5 | `fuzzy.tiny` | 0.4% | 0.4% | 10 | below the Rust port threshold (0.4% of the run, 2% needed) |",
             "| 6 | `util.f0` | 0.1% | 0.1% | - |",
         ] {
             assert!(md.contains(row), "{row}\n{md}");

@@ -368,7 +368,7 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
             functions.push(hotspot(ctx, f, flat, cum));
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&out) })
+    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), call_paths: Vec::new(), output: combined(&out) })
 }
 
 fn pkg_name(ctx: &Ctx, hs: &Hotspot) -> Result<String> {

@@ -59,7 +59,24 @@ Step by step:
 | `status` / `doctor` | where things stand / what's installed |
 | `languages` | what it speaks, what's installed here, and the roadmap |
 
-Useful `scan` flags: `--duration 30` for servers and GUIs, `--calibrate` to measure the profiler's overhead, `--explain` to check the setup without running, `--keep-failed` (Python) to rank a run that exits non-zero, with a warning, instead of aborting. The table shows each function's total and self time; a function whose own code (plus the helpers a port would cover) is under 2% of the run is marked "time is in callees/I/O", because a port can't speed up database, network or library calls. Commands with `--json`: scan, port, verify, enable, disable, bench, check, import, report, status, doctor, languages.
+Useful `scan` flags: `--duration 30` for servers and GUIs, `--calibrate` to measure the profiler's overhead, `--explain` to check the setup without running, `--keep-failed` (Python) to rank a run that exits non-zero, with a warning, instead of aborting. The method table uses a 2% threshold for Rust port suggestions. Commands with `--json`: scan, port, verify, enable, disable, bench, check, import, report, status, doctor, languages.
+
+Java and Kotlin scans show **Distributed work by caller**. Offline scans accept `--profile game.jfr` or `--profile server.sparkprofile`. Add `--sources DIR` to focus caller rows on your code and check methods for Rust ports. Each row shows the share of the recording under a caller's branches. Branches within a row use the outermost occurrence of the caller per stack, grouping overloads by method name. Nested rows can overlap. JFR sample counts and Spark's recorded weights appear separately. Use branches to trace repeated work across methods and measure its effect on frame or tick times.
+
+Use `fast-anything scan --profile terrain.jfr --operation-counts counts.json` to display counters collected separately under comparable workloads. For example, `counts.json` could contain:
+
+```json
+[
+  {
+    "operation": "uniform uploads",
+    "work_unit": "frame",
+    "baseline": { "operations": 5200, "work_units": 100 },
+    "candidate": { "operations": 200, "work_units": 100 }
+  }
+]
+```
+
+This reports 52 and 2 uploads per frame. Use frame timing and GPU or wait measurements to check the user-visible impact.
 
 ### Check a port in CI
 

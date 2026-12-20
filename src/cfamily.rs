@@ -1137,7 +1137,7 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
     } else {
         Vec::new()
     };
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, call_paths: Vec::new(), output: combined(&ran) })
 }
 
 // ------------------------------------------------------------------ recording

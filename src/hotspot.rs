@@ -109,7 +109,7 @@ impl Hotspot {
             Some(b.clone())
         } else if self.share < WORTH_IT {
             Some(format!(
-                "too small to matter ({:.1}% of the run, {:.0}% needed)",
+                "below the Rust port threshold ({:.1}% of the run, {:.0}% needed)",
                 self.share * 100.0,
                 WORTH_IT * 100.0
             ))

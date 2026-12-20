@@ -4,6 +4,7 @@ mod agent;
 mod android;
 mod backend;
 mod bench;
+mod call_paths;
 mod cfamily;
 mod check;
 mod csharp;
@@ -119,7 +120,10 @@ enum Cmd {
         /// Java: rank methods from a recording you already have (.jfr, .sparkprofile) instead of running the app; repeat it
         #[arg(long, value_name = "FILE", conflicts_with_all = ["command", "android", "calibrate", "duration"])]
         profile: Vec<PathBuf>,
-        /// With --profile or --method: a folder of Java sources; repeat it (the first folder with a class wins)
+        /// With --profile: compare independently measured operation counts from a JSON file
+        #[arg(long, value_name = "FILE", requires = "profile", conflicts_with = "explain")]
+        operation_counts: Option<PathBuf>,
+        /// With --profile or --method: Java sources for port suggestions; repeat it (the first folder with a class wins)
         #[arg(long, value_name = "DIR")]
         sources: Vec<PathBuf>,
         /// With --profile: runtime method names to source names (Forge's srg-mojang.tsv, or two columns)
@@ -409,8 +413,10 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Scan { profile, method, sources, mappings, .. } if !profile.is_empty() || !method.is_empty() => {
-            let opts = jvmpack::ScanOpts { profiles: profile, sources, mappings, methods: method };
+        Cmd::Scan { profile, method, sources, mappings, operation_counts, .. }
+            if !profile.is_empty() || !method.is_empty() =>
+        {
+            let opts = jvmpack::ScanOpts { profiles: profile, sources, mappings, methods: method, operation_counts };
             let out = jvmpack::scan(root, &opts)?;
             if json {
                 show::json(&show::scan_json(&out))

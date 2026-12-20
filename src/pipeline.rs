@@ -22,6 +22,10 @@ pub struct ScanOut {
     pub app_output: Option<PathBuf>,
     /// Median time of the app without the profiler, when the scan was calibrated.
     pub unprofiled: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub call_paths: Vec<crate::call_paths::CallPaths>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operation_counts: Vec<crate::call_paths::CountComparison>,
 }
 
 impl ScanOut {
@@ -116,7 +120,16 @@ pub fn scan_with(
     } else {
         None
     };
-    Ok(ScanOut { command, wall: profile.wall, hotspots, notes, app_output, unprofiled })
+    Ok(ScanOut {
+        command,
+        wall: profile.wall,
+        hotspots,
+        notes,
+        app_output,
+        unprofiled,
+        call_paths: profile.call_paths,
+        operation_counts: Vec::new(),
+    })
 }
 
 /// What  scan --explain  finds without running the app (#136).
@@ -487,7 +500,7 @@ pub fn no_candidate_hint(top_share: f64) -> &'static str {
     if top_share < 0.10 {
         "This usually means the app is I/O-bound (waiting on the network, disk or a database) or spends its time inside libraries — a Rust port can't speed that up. Look instead at query and index tuning, caching, batching, and cutting round-trips."
     } else {
-        "The hottest functions are either too small to matter or not portable yet (see the ✗ reasons). Nothing here is worth porting right now."
+        "The hottest functions are below the Rust port threshold or blocked (see the ✗ reasons). Check their callers for work you can eliminate."
     }
 }
 

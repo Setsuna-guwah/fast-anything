@@ -636,7 +636,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             }
         })
         .collect();
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&out) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, call_paths: Vec::new(), output: combined(&out) })
 }
 
 // ------------------------------------------------------------------ editing the source

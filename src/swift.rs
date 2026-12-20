@@ -598,7 +598,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
         "the Swift app produced no profile; check the selected product and exercise its functions"
     );
     let notes = vec!["Swift timings include instrumentation overhead. Use --calibrate for a baseline.".into()];
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, call_paths: Vec::new(), output: combined(&ran) })
 }
 
 fn matching(text: &str, hs: &Hotspot) -> Result<Function> {

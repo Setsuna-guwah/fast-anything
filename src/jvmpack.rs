@@ -8,6 +8,7 @@
 //!   code is checked against the Java original.
 
 use crate::backend::{Lang, Recording};
+use crate::call_paths::{self, Edges};
 use crate::hotspot::{self, Hotspot};
 use crate::java::{self, Method};
 use crate::pipeline::ScanOut;
@@ -46,6 +47,7 @@ pub struct ScanOpts {
     pub sources: Vec<PathBuf>,
     pub mappings: Option<PathBuf>,
     pub methods: Vec<String>,
+    pub operation_counts: Option<PathBuf>,
 }
 
 /// One frame of a profile, summed: samples (JFR) or milliseconds (spark).
@@ -62,37 +64,52 @@ pub(crate) struct Frame {
 struct Agg {
     total: f64,
     frames: Vec<Frame>,
+    edges: Vec<(String, String, f64)>,
 }
 
 pub fn scan(root: &Path, opts: &ScanOpts) -> Result<ScanOut> {
-    ensure!(!opts.sources.is_empty(), "say where the Java sources are:  --sources DIR  (repeat it for more folders)");
+    ensure!(opts.methods.is_empty() || !opts.sources.is_empty(), "--method requires --sources DIR");
+    let operation_counts = match &opts.operation_counts {
+        Some(file) => call_paths::read_counts(&root.join(file))?,
+        None => Vec::new(),
+    };
     let mut ctx = Ctx::open(root)?;
-    let java = java::build_java(&ctx.root)?;
+    let java = (!opts.sources.is_empty() || opts.profiles.iter().any(|p| p.extension().is_some_and(|e| e == "jfr")))
+        .then(|| java::build_java(&ctx.root))
+        .transpose()?;
     let mut notes = Vec::new();
-    let (mut total, mut frames, mut wall) = (0.0, Vec::new(), 0.0);
+    let (mut frames, mut wall) = (Vec::new(), 0.0);
+    let (mut jfr, mut spark) = ((0.0, Edges::new()), (0.0, Edges::new()));
     for p in &opts.profiles {
         let p = if p.is_absolute() { p.clone() } else { ctx.root.join(p) };
         ensure!(p.is_file(), "no profile at {}", p.display());
         ui_step(format!("reading {}", p.display()));
-        let (t, f) = match p.extension().and_then(|e| e.to_str()) {
+        let (t, f, edges, bucket, seconds) = match p.extension().and_then(|e| e.to_str()) {
             Some("jfr") => {
-                let (t, f) = read_jfr(&ctx, &java, &p)?;
-                wall += t * JFR_SAMPLE_SECS;
-                (t, f)
+                let agg = read_jfr(&ctx, java.as_deref().context("no Java runtime for JFR")?, &p)?;
+                let edges: Edges = agg.edges.into_iter().map(|(a, b, w)| ((a, b), w)).collect();
+                (agg.total, agg.frames, edges, &mut jfr, JFR_SAMPLE_SECS)
             }
             Some("sparkprofile") => {
-                let (t, f) = read_spark(&fs::read(&p)?)?;
-                wall += t / 1000.0;
-                (t, f)
+                let (t, f, edges) = read_spark(&fs::read(&p)?)?;
+                (t, f, edges, &mut spark, 0.001)
             }
             _ => bail!("{}: profiles are .jfr (Java Flight Recorder) or .sparkprofile (spark)", p.display()),
         };
-        total += t;
-        frames.extend(f);
+        bucket.0 += t;
+        for (edge, weight) in edges {
+            *bucket.1.entry(edge).or_default() += weight;
+        }
+        wall += t * seconds;
+        frames.extend(f.into_iter().map(|mut f| {
+            f.own *= seconds;
+            f.incl *= seconds;
+            f
+        }));
     }
     if opts.profiles.iter().any(|p| p.extension().is_some_and(|e| e == "jfr")) {
         notes.push(format!(
-            "times come from sample counts ({} ms per sample) summed over every thread, not from a stopwatch",
+            "JFR time estimates use {} ms per sample summed over every sampled thread",
             JFR_SAMPLE_SECS * 1000.0
         ));
     }
@@ -100,25 +117,55 @@ pub fn scan(root: &Path, opts: &ScanOpts) -> Result<ScanOut> {
         Some(m) => read_mappings(&fs::read_to_string(m).with_context(|| format!("reading {}", m.display()))?),
         None => HashMap::new(),
     };
-    // the classes worth reading: busy enough in the profile, or asked for by name
+    // The classes worth reading for port suggestions. Call paths use the recording's edges directly.
     let mut busy: HashMap<String, f64> = HashMap::new();
     for f in &frames {
         *busy.entry(outer(&f.class).to_string()).or_default() += f.incl;
     }
     let mut wanted: HashSet<String> =
-        busy.into_iter().filter(|(_, n)| total > 0.0 && n / total >= MIN_CLASS_SHARE).map(|(c, _)| c).collect();
+        busy.into_iter().filter(|(_, n)| wall > 0.0 && n / wall >= MIN_CLASS_SHARE).map(|(c, _)| c).collect();
     for m in &opts.methods {
         let (class, _) = m.rsplit_once('.').with_context(|| format!("{m}: name a method as  pkg.Class.method"))?;
         wanted.insert(outer(class).to_string());
     }
-    let files = find_sources(&ctx.root, &opts.sources, &wanted);
-    ensure!(!files.is_empty(), "none of the profiled classes is in --sources");
-    ui_step(format!("reading {} source files", files.len()));
-    let methods = java::describe(&ctx, &java, &files)?;
-    let (mut hotspots, info) = rank(&ctx, &methods, &frames, total, wall.max(1e-9), &names, &opts.methods)?;
-    if total == 0.0 {
-        wall = 0.0;
+    let methods = if opts.sources.is_empty() {
+        Vec::new()
+    } else {
+        let files = find_sources(&ctx.root, &opts.sources, &wanted);
+        ensure!(!files.is_empty(), "none of the profiled classes is in --sources");
+        ui_step(format!("reading {} source files", files.len()));
+        java::describe(&ctx, java.as_deref().context("no Java runtime for source analysis")?, &files)?
+    };
+    let classes: HashSet<_> = methods.iter().map(|m| m.class.as_str()).collect();
+    let call_paths = [("JFR execution samples", jfr), ("Spark recorded milliseconds", spark)]
+        .into_iter()
+        .filter_map(|(unit, (total, edges))| {
+            call_paths::summarize(
+                unit,
+                total,
+                edges,
+                |id| classes.is_empty() || id.rsplit_once('.').is_some_and(|(class, _)| classes.contains(class)),
+                |id| {
+                    let (class, method) = id.rsplit_once('.').unwrap_or_default();
+                    names.get(method).map_or_else(|| id.clone(), |mapped| format!("{class}.{mapped} ({method})"))
+                },
+            )
+        })
+        .collect();
+    if opts.sources.is_empty() {
+        notes.push("provide --sources DIR to check methods for Rust ports".into());
+        return Ok(ScanOut {
+            command: Vec::new(),
+            wall,
+            hotspots: Vec::new(),
+            notes,
+            app_output: None,
+            unprofiled: None,
+            call_paths,
+            operation_counts,
+        });
     }
+    let (mut hotspots, info) = rank(&ctx, &methods, &frames, wall, wall.max(1e-9), &names, &opts.methods)?;
     hotspots = hotspot::rank(hotspots, wall.max(1e-9));
     // overloads (Mth.getSeed(int,int,int) and getSeed(Vec3i)) get their line in the id, so port can tell them apart
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -147,14 +194,23 @@ pub fn scan(root: &Path, opts: &ScanOpts) -> Result<ScanOut> {
     }
     ctx.state.command = Vec::new();
     ctx.state.lang = Lang::Java;
-    ctx.state.runtime = Some(java);
+    ctx.state.runtime = java;
     ctx.state.base = ".".into();
     ctx.state.wall = wall;
     ctx.state.hotspots = hotspots.clone();
     ctx.state.unprofiled = None;
     ctx.save()?;
     notes.push("this scan came from recordings: record calls with  fast-anything port ID --calls FILE  (see  fast-anything mixin ) or  --classpath JARS".into());
-    Ok(ScanOut { command: Vec::new(), wall, hotspots, notes, app_output: None, unprofiled: None })
+    Ok(ScanOut {
+        command: Vec::new(),
+        wall,
+        hotspots,
+        notes,
+        app_output: None,
+        unprofiled: None,
+        call_paths,
+        operation_counts,
+    })
 }
 
 fn ui_step(s: String) {
@@ -321,7 +377,7 @@ fn find_sources(root: &Path, dirs: &[PathBuf], wanted: &HashSet<String>) -> Vec<
     out
 }
 
-fn read_jfr(ctx: &Ctx, java: &str, file: &Path) -> Result<(f64, Vec<Frame>)> {
+fn read_jfr(ctx: &Ctx, java: &str, file: &Path) -> Result<Agg> {
     let script = ctx.fast.join("JfrAgg.java");
     fs::write(&script, JFR_AGG)?;
     let out = ctx.fast.join("jfr-frames.json");
@@ -330,8 +386,7 @@ fn read_jfr(ctx: &Ctx, java: &str, file: &Path) -> Result<(f64, Vec<Frame>)> {
         "java",
     )?;
     ensure!(run.status.success(), "reading {} failed:\n{}", file.display(), tail(&combined(&run), 20));
-    let agg: Agg = serde_json::from_str(&fs::read_to_string(&out)?).context("reading the summed recording")?;
-    Ok((agg.total, agg.frames))
+    serde_json::from_reader(fs::File::open(out)?).context("reading the summed recording")
 }
 
 // ------------------------------------------------------------------ spark
@@ -394,7 +449,7 @@ fn fields(b: &[u8], start: usize, end: usize) -> Result<Vec<(u64, Field)>> {
 /// A frame without its times: class, method, line.
 type Key = (String, String, u32);
 
-pub(crate) fn read_spark(b: &[u8]) -> Result<(f64, Vec<Frame>)> {
+fn read_spark(b: &[u8]) -> Result<(f64, Vec<Frame>, Edges)> {
     struct Node {
         class: String,
         method: String,
@@ -417,6 +472,7 @@ pub(crate) fn read_spark(b: &[u8]) -> Result<(f64, Vec<Frame>)> {
         }
     };
     let mut sums: HashMap<(String, String, u32), (f64, f64)> = HashMap::new();
+    let mut edges = Edges::new();
     let mut total = 0.0;
     for (num, thread) in fields(b, 0, b.len())? {
         let (2, Field::Bytes(s, e)) = (num, thread) else { continue };
@@ -455,6 +511,13 @@ pub(crate) fn read_spark(b: &[u8]) -> Result<(f64, Vec<Frame>)> {
             let own = n.time - n.kids.iter().filter_map(|&k| nodes.get(k)).map(|k| k.time).sum::<f64>();
             let e = sums.entry(key.clone()).or_default();
             e.0 += own.max(0.0);
+            if !path.iter().any(|(class, method, _)| *class == n.class && *method == n.method) {
+                let caller = format!("{}.{}", n.class, n.method);
+                for child in n.kids.iter().filter_map(|&k| nodes.get(k)) {
+                    let callee = format!("{}.{}", child.class, child.method);
+                    *edges.entry((caller.clone(), callee)).or_default() += child.time;
+                }
+            }
             let outermost = !path.contains(&key);
             if outermost {
                 e.1 += n.time;
@@ -470,7 +533,7 @@ pub(crate) fn read_spark(b: &[u8]) -> Result<(f64, Vec<Frame>)> {
     }
     let frames =
         sums.into_iter().map(|((class, method, line), (own, incl))| Frame { class, method, line, own, incl }).collect();
-    Ok((total, frames))
+    Ok((total, frames, edges))
 }
 
 // ------------------------------------------------------------------ recording without the app
@@ -1048,11 +1111,12 @@ mod tests {
         bytes(5, &[0], &mut thread);
         let mut file = Vec::new();
         bytes(2, &thread, &mut file);
-        let (total, mut frames) = read_spark(&file).unwrap();
+        let (total, mut frames, edges) = read_spark(&file).unwrap();
         frames.sort_by(|a, b| a.class.cmp(&b.class));
         assert_eq!(total, 10.0);
         assert_eq!((frames[0].own, frames[0].incl), (3.0, 10.0));
         assert_eq!((frames[1].method.as_str(), frames[1].own, frames[1].incl), ("hot", 7.0, 7.0));
+        assert_eq!(edges.values().copied().collect::<Vec<_>>(), [7.0]);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! on Java 21 (where FFM is a preview API) without --enable-preview.
 
 use crate::backend::{self, Profile, Recording};
+use crate::call_paths::{self, Edges};
 use crate::hotspot::{Hotspot, Param};
 use crate::native::{self, Flavor, Patches};
 use crate::python::DISABLE_ENV;
@@ -410,6 +411,7 @@ pub(crate) fn profile_with(
         by_name.entry((m.class.clone(), m.name.clone())).or_default().push(i);
     }
     let (mut total, mut own, mut incl) = (0u64, HashMap::<usize, u64>::new(), HashMap::<usize, u64>::new());
+    let mut edges = Edges::new();
     for ev in &events {
         let Some(frames) = ev["values"]["stackTrace"]["frames"].as_array() else { continue };
         if frames.is_empty() {
@@ -417,9 +419,20 @@ pub(crate) fn profile_with(
         }
         total += 1;
         let mut seen = HashSet::new();
-        for (depth, f) in frames.iter().enumerate() {
+        let mut seen_callers = HashSet::new();
+        let mut parent = None;
+        for (depth, f) in frames.iter().enumerate().rev() {
             let class = f["method"]["type"]["name"].as_str().unwrap_or_default().replace('/', ".");
             let name = f["method"]["name"].as_str().unwrap_or_default().to_string();
+            if class.is_empty() || name.is_empty() {
+                parent = None;
+            } else {
+                let id = format!("{class}.{name}");
+                if let Some(caller) = parent.take() {
+                    *edges.entry((caller, id.clone())).or_default() += 1.0;
+                }
+                parent = seen_callers.insert(id.clone()).then_some(id);
+            }
             let Some(cands) = by_name.get(&(class, name)) else { continue };
             let line = f["lineNumber"].as_i64().unwrap_or(0) as u32;
             let i =
@@ -461,7 +474,17 @@ pub(crate) fn profile_with(
             )
         })
         .collect();
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run) })
+    let classes: HashSet<_> = methods.iter().map(|m| m.class.as_str()).collect();
+    let call_paths = call_paths::summarize(
+        "JFR execution samples",
+        total as f64,
+        edges,
+        |id| id.rsplit_once('.').is_some_and(|(class, _)| classes.contains(class)),
+        |id| id,
+    )
+    .into_iter()
+    .collect();
+    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), call_paths, output: combined(&run) })
 }
 
 // ------------------------------------------------------------------ editing the source
