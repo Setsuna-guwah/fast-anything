@@ -48,21 +48,30 @@ inline unsigned long long next() {
     r ^= r << 17;
     return r;
 }
+// The file named by an environment variable, opened for writing (null if it isn't set or can't be created).
+// On Windows the name and the path stay UTF-16: getenv and fopen use the ANSI code page, which turns a
+// project folder with other characters into one that doesn't exist.
+inline FILE *open_out(const char *var) {
+#ifdef _WIN32
+    std::wstring name(var, var + std::strlen(var));
+    const wchar_t *path = _wgetenv(name.c_str());
+    return path ? _wfopen(path, L"wb") : nullptr;
+#else
+    const char *path = std::getenv(var);
+    return path ? std::fopen(path, "wb") : nullptr;
+#endif
+}
 inline void save() {
     auto &s = st();
-    if (const char *path = std::getenv("FAST_ANYTHING_RECORD_OUT")) {
-        if (FILE *f = std::fopen(path, "wb")) {
-            for (auto &l : s.kept) std::fprintf(f, "%s\n", l.c_str());
-            for (auto &l : s.derived) std::fprintf(f, "%s\n", l.c_str());
-            std::fclose(f);
-        }
+    if (FILE *f = open_out("FAST_ANYTHING_RECORD_OUT")) {
+        for (auto &l : s.kept) std::fprintf(f, "%s\n", l.c_str());
+        for (auto &l : s.derived) std::fprintf(f, "%s\n", l.c_str());
+        std::fclose(f);
     }
-    if (const char *path = std::getenv("FAST_ANYTHING_RECORD_META")) {
-        if (FILE *f = std::fopen(path, "wb")) {
-            std::fprintf(f, "{\"calls\":%lld,\"kept\":%zu,\"skipped\":%lld,\"unsupported\":[%s],\"original_ns\":%.3f}", s.calls, s.kept.size(), s.skipped,
-                         s.skipped ? "\"a value JSON can't hold\"" : "", s.calls ? (double) s.nanos / (double) s.calls : 0.0);
-            std::fclose(f);
-        }
+    if (FILE *f = open_out("FAST_ANYTHING_RECORD_META")) {
+        std::fprintf(f, "{\"calls\":%lld,\"kept\":%zu,\"skipped\":%lld,\"unsupported\":[%s],\"original_ns\":%.3f}", s.calls, s.kept.size(), s.skipped,
+                     s.skipped ? "\"a value JSON can't hold\"" : "", s.calls ? (double) s.nanos / (double) s.calls : 0.0);
+        std::fclose(f);
     }
 }
 inline bool &registered() {

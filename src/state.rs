@@ -99,8 +99,16 @@ fn without_blocks(text: &str) -> String {
     let text = without_inline(text.strip_prefix('\u{feff}').unwrap_or(text));
     let mut out = String::with_capacity(text.len());
     let mut inside = false;
-    for line in text.split_inclusive('\n') {
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
         if !inside && line.contains(">>> fast-anything: ") {
+            if lines.peek().is_some_and(|next| next.trim_end_matches(['\r', '\n']) == crate::backend::OWNED_LINE_BREAK)
+            {
+                let nl = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                if out.ends_with(nl) {
+                    out.truncate(out.len() - nl.len());
+                }
+            }
             inside = true;
         }
         if !inside {
@@ -194,6 +202,19 @@ pub struct Micro {
     pub clock_ns: f64,
 }
 
+/// Whether the project has a .fast/state.json that can't be read or parsed.
+pub fn unreadable(root: &Path) -> bool {
+    fs::read(util::absolute(root).join(".fast").join("state.json"))
+        .is_ok_and(|bytes| serde_json::from_slice::<State>(&bytes).is_err())
+}
+
+/// What opening a project does about a state.json that can't be parsed.
+#[derive(PartialEq)]
+enum Unreadable {
+    Fail,
+    MoveAside,
+}
+
 pub struct Ctx {
     pub root: PathBuf,
     pub fast: PathBuf,
@@ -208,6 +229,16 @@ impl Ctx {
     }
 
     pub fn open(root: &Path) -> Result<Ctx> {
+        Ctx::open_as(root, Unreadable::Fail)
+    }
+
+    /// [`Ctx::open`], except that a state.json that can't be parsed (cut short, merge conflict markers) is
+    /// moved aside to state.json.bad and replaced by an empty state, for the command that writes a new one anyway.
+    pub fn open_or_reset(root: &Path) -> Result<Ctx> {
+        Ctx::open_as(root, Unreadable::MoveAside)
+    }
+
+    fn open_as(root: &Path, on_bad: Unreadable) -> Result<Ctx> {
         let root = util::absolute(root);
         ensure!(root.is_dir(), "{} isn't a folder", root.display());
         let fast = root.join(".fast");
@@ -218,7 +249,25 @@ impl Ctx {
         }
         let path = fast.join("state.json");
         let state = if path.exists() {
-            serde_json::from_str(&fs::read_to_string(&path)?).context("reading .fast/state.json")?
+            match serde_json::from_slice(&fs::read(&path).context("reading .fast/state.json")?) {
+                Ok(state) => state,
+                Err(e) if on_bad == Unreadable::MoveAside => {
+                    let bad = fast.join("state.json.bad");
+                    fs::rename(&path, &bad)
+                        .with_context(|| format!("moving the unreadable {} aside", path.display()))?;
+                    crate::ui::notice(format!(
+                        "{} can't be read ({e}); it was moved to {} and this scan starts from an empty state. Ports under .fast/ports are kept, but no longer listed",
+                        path.display(),
+                        bad.display()
+                    ));
+                    State { version: 1, ..State::default() }
+                }
+                Err(e) => {
+                    return Err(e).context(
+                        "reading .fast/state.json (it can't be parsed: run  fast-anything scan -- ...  to start over, which keeps the old file as state.json.bad, or delete it)",
+                    );
+                }
+            }
         } else {
             State { version: 1, ..State::default() }
         };
@@ -231,8 +280,14 @@ impl Ctx {
         fs::rename(&tmp, self.fast.join("state.json")).context("saving .fast/state.json")
     }
 
+    /// The interpreter or compiler of the last scan. A state without the command of that scan counts as no
+    /// scan: the commands that run the app again slice it.
     pub fn runtime(&self) -> Result<&str> {
-        self.state.runtime.as_deref().context("no scan yet: run  fast-anything scan -- python your_app.py  (or node)")
+        self.state
+            .runtime
+            .as_deref()
+            .filter(|_| !self.state.command.is_empty())
+            .context("no scan yet: run  fast-anything scan -- python your_app.py  (or node)")
     }
 
     pub fn lib_dir(&self) -> PathBuf {
@@ -288,6 +343,59 @@ impl Ctx {
 mod tests {
     use super::*;
 
+    fn project_with_state(name: &str, state: &[u8]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("fa-state-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".fast")).unwrap();
+        fs::write(root.join(".fast/state.json"), state).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_state_that_cant_be_read_says_what_to_do_and_scan_starts_over() {
+        let cases: [(&str, &[u8]); 3] = [
+            ("cut", br#"{ "version": 1, "#),
+            ("conflict", b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> x\n"),
+            ("bytes", b"\xff\xfe{"),
+        ];
+        for (name, bytes) in cases {
+            let root = project_with_state(name, bytes);
+            assert!(unreadable(&root), "{name}");
+            let err = format!("{:#}", Ctx::open(&root).err().expect("a state that can't be parsed"));
+            assert!(err.contains(".fast/state.json") && err.contains("fast-anything scan"), "{name}: {err}");
+            assert_eq!(fs::read(root.join(".fast/state.json")).unwrap(), bytes, "open leaves the file alone");
+
+            let ctx = Ctx::open_or_reset(&root).unwrap();
+            assert!(ctx.state.command.is_empty() && ctx.state.ports.is_empty() && ctx.state.version == 1);
+            assert_eq!(fs::read(root.join(".fast/state.json.bad")).unwrap(), bytes, "{name}: kept for the user");
+            assert!(!root.join(".fast/state.json").exists() && !unreadable(&root));
+            ctx.save().unwrap();
+            assert!(Ctx::open(&root).is_ok(), "{name}: scan's own save is readable");
+            let _ = fs::remove_dir_all(root);
+        }
+        // a state that reads fine is never moved
+        let root = project_with_state("fine", br#"{"version":1,"command":["python","app.py"],"runtime":"python"}"#);
+        assert!(!unreadable(&root));
+        assert_eq!(Ctx::open_or_reset(&root).unwrap().state.command, ["python", "app.py"]);
+        assert!(!root.join(".fast/state.json.bad").exists());
+        assert!(!unreadable(&root.join("no-such-project")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_state_without_the_scan_command_is_no_scan_yet() {
+        // runtime (or the old `python` key) is there, the command isn't: every re-run slices the command
+        let root = project_with_state("nocommand", br#"{"version":1,"python":"python","hotspots":[]}"#);
+        let ctx = Ctx::open(&root).unwrap();
+        assert_eq!(ctx.state.runtime.as_deref(), Some("python"));
+        let err = ctx.runtime().unwrap_err().to_string();
+        assert!(err.starts_with("no scan yet"), "{err}");
+        let root2 = project_with_state("command", br#"{"version":1,"command":["python","app.py"],"python":"python"}"#);
+        assert_eq!(Ctx::open(&root2).unwrap().runtime().unwrap(), "python");
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
+    }
+
     #[test]
     fn slower_only_when_measured_below_one() {
         let v = |speedup| Verify {
@@ -325,6 +433,24 @@ mod tests {
         assert!(found(enabled, &kept[0]), "an enabled port isn't a change to the original");
         assert_eq!(verbatim(enabled, &["static int lev(String a) {\n    return a.length();\n}"]), kept);
         assert!(!found(&enabled.replace("a.length()", "a.length() + 1"), &kept[0]));
+    }
+
+    #[test]
+    fn bridge_splices_preserve_verbatim_source_checks() {
+        for nl in ["\n", "\r\n"] {
+            for original in
+                ["int f(int x) { return x; }".to_string(), format!("int f(int x) {{{nl}    return x;{nl}}}{nl}")]
+            {
+                let after_opening = original.find('{').unwrap() + 1;
+                let before_closing = original.rfind('}').unwrap();
+                let mut enabled = original.clone();
+                enabled.insert_str(before_closing, &crate::backend::splice_marked("f end", "}", nl));
+                enabled.insert_str(after_opening, &crate::backend::splice_marked("f", "if (on) return fast(x);", nl));
+                enabled.push_str(&crate::backend::splice_marked("f bridge", "static int on;", nl));
+                assert!(found(&enabled, &original), "{enabled:?}");
+                assert!(!found(&enabled.replace("return x;", "return 2 * x;"), &original));
+            }
+        }
     }
 
     #[test]

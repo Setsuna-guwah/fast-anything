@@ -5,7 +5,9 @@ mod android;
 mod backend;
 mod bench;
 mod cfamily;
+mod check;
 mod csharp;
+mod cuda;
 mod device;
 mod doctor;
 mod golang;
@@ -27,6 +29,7 @@ mod ruby;
 mod sha256;
 mod show;
 mod state;
+mod swift;
 mod ui;
 mod util;
 
@@ -54,6 +57,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Build a CUDA GPU module from an explicit Rust device function and CUDA kernel wrapper
+    CudaDevice {
+        /// no_std Rust source exporting C ABI device functions
+        #[arg(long)]
+        rust: PathBuf,
+        /// CUDA source defining the kernel entry points and calling the Rust functions
+        #[arg(long)]
+        wrapper: PathBuf,
+        /// GPU architecture, for example sm_86 for an RTX 3050
+        #[arg(long)]
+        arch: String,
+    },
+    /// Capture GPU kernels, copies and CUDA API activity with Nsight Systems after an nvcc scan
+    CudaTrace {
+        /// Run the app with all Rust ports disabled
+        #[arg(long)]
+        original: bool,
+    },
     /// Everything in one go: scan, port the hottest functions with your agent, verify, switch on, benchmark
     Go {
         /// Coding agent that writes the Rust: claude, codex, or any command that reads a prompt on stdin
@@ -77,8 +98,8 @@ enum Cmd {
     },
     /// Run your app under a profiler and rank what's worth porting
     Scan {
-        /// Stop the app after this many seconds and rank what ran (Python, Node, Go, Java, Kotlin, Ruby, PHP, C, C++, R, C#, PowerShell: servers and GUIs that don't exit)
-        #[arg(long, value_name = "SECS")]
+        /// Stop a supported app after this many seconds and rank what ran (including Swift GUIs)
+        #[arg(long, value_name = "SECS", value_parser = duration_secs)]
         duration: Option<f64>,
         /// Also time the app 3 times without the profiler, to show how much profiling slowed it down
         #[arg(long, conflicts_with = "duration")]
@@ -89,6 +110,9 @@ enum Cmd {
         /// With --android: the device's serial, as adb devices lists it
         #[arg(long, requires = "android", conflicts_with = "command")]
         device: Option<String>,
+        /// Rank the profile even if the app exits non-zero or raises, with a warning (Python only; for suites that fail only under the profiler)
+        #[arg(long, conflicts_with_all = ["android", "explain"])]
+        keep_failed: bool,
         /// Say what the scan would profile and how (language, runtime, Android modules), without running the app
         #[arg(long)]
         explain: bool,
@@ -180,6 +204,15 @@ enum Cmd {
         /// Rounds: each runs the original twice (an A/A control for noise) and Rust once, plus one warm-up per side (5 = 11 original runs, 6 Rust runs)
         #[arg(long, default_value_t = 5)]
         runs: usize,
+    },
+    /// Replay enabled ports and check whole-app performance for CI
+    Check {
+        /// Measured rounds (at least 3, each runs the original twice and Rust once)
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        /// Allow this percentage of slowdown before failing
+        #[arg(long, default_value_t = 0.0)]
+        max_slowdown: f64,
     },
     /// Attach evidence measured on an Android device; the report keeps it apart from the host numbers
     Import {
@@ -310,6 +343,19 @@ impl ImportCmd {
     }
 }
 
+/// --duration: seconds, more than 0 and at most a day (an absurd value would overflow the timeout the backends compute).
+fn duration_secs(s: &str) -> Result<f64, String> {
+    let secs: f64 = s.parse().map_err(|_| format!("`{s}` isn't a number of seconds, e.g. --duration 30"))?;
+    if device::valid_seconds(secs) {
+        Ok(secs)
+    } else {
+        Err(format!(
+            "--duration takes a number of seconds above 0 and up to {}, e.g. --duration 30",
+            device::MAX_SECONDS
+        ))
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let root = util::absolute(&cli.dir);
@@ -330,16 +376,14 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
         match &cmd {
             Cmd::Go { .. } | Cmd::Build | Cmd::Clean { .. } | Cmd::Mcp => {
                 bail!(
-                    "--json isn't supported for this command (supported: scan, port, mixin, verify, enable, disable, bench, import, report, status, doctor, languages)"
+                    "--json isn't supported for this command (supported: scan, port, mixin, verify, enable, disable, bench, check, import, report, status, doctor, languages)"
                 );
             }
             _ => ui::set_quiet(true),
         }
     }
-    if matches!(cmd, Cmd::Mcp) {
-        return mcp::serve();
-    }
-    if !json {
+    // the MCP server speaks JSON-RPC on stdout, so no banner there either
+    if !json && !matches!(cmd, Cmd::Check { .. } | Cmd::Mcp) {
         ui::banner();
     }
     match cmd {
@@ -383,8 +427,8 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
             ui::ok(said);
             Ok(())
         }
-        Cmd::Scan { command, duration, calibrate, .. } => {
-            let out = pipeline::scan_with(root, command, duration, calibrate)?;
+        Cmd::Scan { command, duration, calibrate, keep_failed, .. } => {
+            let out = pipeline::scan_with(root, command, duration, calibrate, keep_failed)?;
             if json {
                 show::json(&show::scan_json(&out))
             } else {
@@ -488,6 +532,7 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
         }
         Cmd::Build => pipeline::build_all(root),
         Cmd::Clean { all } => pipeline::clean(root, all),
+        Cmd::Check { runs, max_slowdown } => check::run(root, runs, max_slowdown, json),
         Cmd::Bench { runs } => {
             let out = pipeline::bench(root, runs)?;
             if json {
@@ -495,6 +540,25 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
             } else {
                 show::bench(&out);
                 show::next("fast-anything report");
+                Ok(())
+            }
+        }
+        Cmd::CudaDevice { rust, wrapper, arch } => {
+            let device = cuda::build_device(root, &rust, &wrapper, &arch)?;
+            if json {
+                show::json(&device)
+            } else {
+                ui::ok(format!("CUDA GPU module: {}", device.cubin.display()));
+                Ok(())
+            }
+        }
+        Cmd::CudaTrace { original } => {
+            let capture = cuda::capture(root, original)?;
+            if json {
+                show::json(&capture)
+            } else {
+                ui::ok(format!("CUDA capture: {}", capture.report.display()));
+                ui::line(format!("GPU kernels, transfers and CUDA API summary: {}", capture.summary.display()));
                 Ok(())
             }
         }
@@ -542,7 +606,8 @@ fn run(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Mcp | Cmd::Replay { .. } => unreachable!(),
+        Cmd::Mcp => mcp::serve(root.to_path_buf()),
+        Cmd::Replay { job } => native::replay(&job),
     }
 }
 
@@ -632,6 +697,20 @@ mod tests {
     }
 
     #[test]
+    fn scan_duration_is_a_sane_number_of_seconds() {
+        let scan = |d: &str| Cli::try_parse_from(["fast-anything", "scan", "--duration", d, "--", "python", "app.py"]);
+        assert!(matches!(scan("30").unwrap().cmd, Cmd::Scan { duration: Some(d), .. } if d == 30.0));
+        assert!(matches!(scan("0.5").unwrap().cmd, Cmd::Scan { duration: Some(d), .. } if d == 0.5));
+        // 1e300 used to pass and then panic in Duration::from_secs_f64(d + 15.0)
+        for bad in ["1e300", "86401", "0", "nan", "inf", "abc"] {
+            let err = scan(bad).err().unwrap_or_else(|| panic!("--duration {bad} was accepted"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
+        let android = ["fast-anything", "scan", "--android", "com.example.app", "--duration", "1e300"];
+        assert!(Cli::try_parse_from(android).is_err());
+    }
+
+    #[test]
     fn scan_rejects_unknown_options_before_the_program() {
         let err = Cli::try_parse_from(["fast-anything", "scan", "--unknown", "node", "app.js"]).err().unwrap();
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
@@ -672,6 +751,20 @@ mod tests {
             Cli::try_parse_from(["fast-anything", "report", "--include-android"]).unwrap().cmd,
             Cmd::Report { include_android: true }
         ));
+    }
+
+    #[test]
+    fn scan_keep_failed_is_opt_in_and_not_for_android_or_explain() {
+        let scan =
+            |args: &[&str]| Cli::try_parse_from(["fast-anything", "scan"].into_iter().chain(args.iter().copied()));
+        let Cmd::Scan { keep_failed, .. } = scan(&["--", "pytest"]).unwrap().cmd else { panic!("scan") };
+        assert!(!keep_failed);
+        let Cmd::Scan { keep_failed, command, .. } = scan(&["--keep-failed", "--", "pytest", "-x"]).unwrap().cmd else {
+            panic!("scan")
+        };
+        assert!(keep_failed && command == ["pytest", "-x"]);
+        assert!(scan(&["--keep-failed", "--explain", "--", "pytest"]).is_err());
+        assert!(scan(&["--keep-failed", "--android", "com.example.app"]).is_err());
     }
 
     #[test]

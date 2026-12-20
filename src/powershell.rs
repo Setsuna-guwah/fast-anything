@@ -556,6 +556,11 @@ mod tests {
         dir
     }
 
+    /// (name, calls, own, total) of each ranked function, for a failure message.
+    fn times(p: &Profile) -> Vec<(&str, u64, f64, f64)> {
+        p.functions.iter().map(|f| (f.name.as_str(), f.ncalls, f.tottime, f.cumtime)).collect()
+    }
+
     #[test]
     fn spots_powershell_and_its_script() {
         assert!(is_powershell("pwsh") && is_powershell("powershell.exe") && is_powershell("/usr/bin/pwsh"));
@@ -771,6 +776,73 @@ for ($k = 0; $k -lt 3; $k++) { Step-Work 20000 | Out-Null }\nStart-Sleep -Second
         let work = p.functions.iter().find(|f| f.name == "Step-Work").expect("Step-Work wasn't ranked");
         assert_eq!(work.ncalls, 3);
         assert!((2.5..14.0).contains(&p.wall), "{}", p.wall);
+    }
+
+    /// The calls still running when --duration ends the app (a server's loop) count up to then: the
+    /// timer thread that saves the profile reads the stacks of the thread running the app.
+    #[test]
+    fn duration_counts_the_calls_still_running_when_it_ends_the_app() {
+        let Some(exe) = shell() else {
+            eprintln!("no PowerShell on PATH, skipping");
+            return;
+        };
+        let dir = temp("duration-running");
+        // Serve-Forever -> Crunch -> Spin, again and again: all three are on the stack at the end
+        let app = "function Spin([int]$n) {\n    $s = 0\n    for ($i = 0; $i -lt $n; $i++) { $s += $i * 3 % 7 }\n    $s\n}\n\
+function Crunch([int]$n) {\n    while ($true) { Spin $n | Out-Null }\n}\n\
+function Serve-Forever {\n    Crunch 20000\n}\nServe-Forever\n";
+        fs::write(dir.join("app.ps1"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let p = profile(&ctx, exe, &args("-NoProfile app.ps1"), Some(2.0));
+        let _ = fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        let get =
+            |name: &str| p.functions.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name} wasn't ranked"));
+        let (serve, crunch, spin) = (get("Serve-Forever"), get("Crunch"), get("Spin"));
+        assert_eq!((serve.ncalls, crunch.ncalls), (1, 1));
+        assert!(spin.ncalls > 1, "{}", spin.ncalls);
+        assert!(serve.cumtime > 1.0 && crunch.cumtime > 1.0 && spin.cumtime > 0.5, "{:?}", times(&p));
+        // each call's own time leaves out what it called, the running ones too: they add up to the run
+        let own = serve.tottime + crunch.tottime + spin.tottime;
+        assert!(own <= p.wall + 0.1, "{own}s of own time in a {}s run", p.wall);
+        assert!(spin.tottime > crunch.tottime && spin.tottime > serve.tottime, "{:?}", times(&p));
+    }
+
+    /// An app that finishes fine is a good run, whatever a native command in it returned on the way;
+    /// its own `exit N` is its exit code. (`pwsh -File app.ps1` does the same.)
+    #[test]
+    fn a_failed_native_command_on_the_way_is_not_a_failed_app() {
+        let Some(exe) = shell() else {
+            eprintln!("no PowerShell on PATH, skipping");
+            return;
+        };
+        let dir = temp("exit-code");
+        let fail = "& (Get-Process -Id $PID).Path -NoProfile -Command 'exit 1'\n";
+        let head =
+            "function Add-One([int]$n) {\n    $n + 1\n}\n$n = 0\nfor ($i = 0; $i -lt 20; $i++) { $n = Add-One $n }\n";
+        let apps = [
+            ("on-the-way", format!("{head}{fail}\"done $n\"\n")),
+            ("last-statement", format!("{head}\"done $n\"\n{fail}")),
+            ("exit-zero", format!("{head}{fail}exit 0\n")),
+            ("exit-three", format!("{head}{fail}exit 3\n")),
+        ];
+        let ctx = Ctx::open(&dir).unwrap();
+        let runs: Vec<_> = apps
+            .iter()
+            .map(|(name, text)| {
+                fs::write(dir.join("app.ps1"), text).unwrap();
+                (*name, profile(&ctx, exe, &args("-NoProfile app.ps1"), None))
+            })
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        for (name, run) in &runs[..3] {
+            let p = run.as_ref().unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert!(p.functions.iter().any(|f| f.name == "Add-One" && f.ncalls == 20), "{name}: {:?}", times(p));
+        }
+        assert!(runs[0].1.as_ref().unwrap().output.contains("done 20"), "{}", runs[0].1.as_ref().unwrap().output);
+        let (name, run) = &runs[3];
+        let error = format!("{:#}", run.as_ref().err().unwrap_or_else(|| panic!("{name} should have failed")));
+        assert!(error.contains("exit code: 3") || error.contains("exit status: 3"), "{name}: {error}");
     }
 
     /// The bridge's JSON, and the port wrapper giving its caller what the original's pipeline would.

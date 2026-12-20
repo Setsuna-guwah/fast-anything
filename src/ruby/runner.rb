@@ -14,19 +14,33 @@ NONDET_CALLS = %i[rand srand].freeze
 NONDET_RECEIVERS = %w[Random Time SecureRandom Date DateTime].freeze
 GUARDS = ["__FILE__==$0", "$0==__FILE__", "__FILE__==$PROGRAM_NAME", "$PROGRAM_NAME==__FILE__"].freeze
 
+# The app's  ruby [options] script.rb [args]: -C and -I act as ruby acts on them (in order, so a
+# relative -I follows an earlier -C), -r libraries are returned to be required just before the script.
 def parse_target(argv)
   args = argv.dup
+  includes = []
+  libs = []
   while args.first&.start_with?("-")
     flag = args.shift
-    args.shift if %w[-r -I -C].include?(flag)
+    next unless (opt = flag.match(/\A-([IrC])(.*)\z/m))
+
+    value = opt[2].empty? ? args.shift : opt[2] # -Ilib or -I lib
+    abort "fast-anything: ruby -#{opt[1]} needs a value" if value.nil?
+    case opt[1]
+    when "C" then Dir.chdir(value)
+    when "I" then includes.concat(value.split(File::PATH_SEPARATOR).map { |dir| File.expand_path(dir) })
+    else libs << value
+    end
   end
   abort "fast-anything: give the app as 'ruby script.rb ...'" if args.empty?
-  [File.expand_path(args.shift), args]
+  $LOAD_PATH.unshift(*includes)
+  [File.expand_path(args.shift), args, libs]
 end
 
-def run_target(script, rest)
+def run_target(script, rest, libs = [])
   $0 = script # so "if __FILE__ == $0" runs, as in a normal start
   ARGV.replace(rest)
+  libs.each { |lib| require lib }
   load script
 rescue SystemExit => e
   raise unless e.success?
@@ -166,10 +180,9 @@ end
 # ------------------------------------------------------------------ modes
 
 def cmd_profile(job, argv)
-  script, rest = parse_target(argv)
+  script, rest, libs = parse_target(argv)
   root = File.expand_path(job["root"])
-  stats = Hash.new { |h, k| h[k] = [0, 0.0, 0.0] } # calls, self, cumulative
-  first_line = {}
+  stats = Hash.new { |h, k| h[k] = [0, 0.0, 0.0] } # calls, self, cumulative; per [path, name, def line]
   active = Hash.new(0)
   stack = []
   clock = Process::CLOCK_MONOTONIC
@@ -178,8 +191,8 @@ def cmd_profile(job, argv)
     next unless path.start_with?(root)
 
     if t.event == :call
-      key = [path, t.method_id]
-      first_line[key] ||= t.lineno
+      # the def line tells apart methods of one name in one file (Fast.call, Slow#call)
+      key = [path, t.method_id, t.lineno]
       active[key] += 1
       stack << [key, Process.clock_gettime(clock), 0.0]
     elsif (frame = stack.pop)
@@ -202,7 +215,7 @@ def cmd_profile(job, argv)
   end
   started = Process.clock_gettime(clock)
   begin
-    tracer.enable { run_target(script, rest) }
+    tracer.enable { run_target(script, rest, libs) }
   rescue Interrupt, SystemExit
     raise unless stopped # the app's own, not the one --duration sent
   ensure
@@ -210,9 +223,9 @@ def cmd_profile(job, argv)
   end
   wall = Process.clock_gettime(clock) - started
 
-  rows = stats.filter_map do |(path, name), (calls, own, cum)|
+  rows = stats.filter_map do |(path, name, line), (calls, own, cum)|
     rel = project_relative(root, path) or next
-    [path, rel, first_line[[path, name]], name, calls, own, cum]
+    [path, rel, line, name, calls, own, cum]
   end
   functions = rows.sort_by { |r| -r[6] }.first(40).filter_map do |path, rel, line, name, calls, own, cum|
     info = describe(path, line, name, script, root) or next

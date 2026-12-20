@@ -113,6 +113,11 @@ pub struct BenchResult {
     pub speedup_q3: f64,
     /// The original against itself in each round, in %: how much the app varies on its own.
     pub aa: Spread,
+    /// Per-round wall seconds: original, original control, enabled ports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wall_samples: Vec<[f64; 3]>,
+    /// Paired percentage change from original to enabled (positive means slower).
+    pub change_pct: Option<Spread>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
     /// CPU time (user + system) of the app and the processes it waited for, when the OS tells.
@@ -440,6 +445,7 @@ fn summarize(wall: &[[f64; 3]], cpu: &[[Option<f64>; 3]]) -> BenchResult {
         speedup_q1: ratio.q1,
         speedup_q3: ratio.q3,
         aa,
+        change_pct: Some(rust),
         verdict: Some(verdict(&aa, &rust)),
         cpu_before: cpu_before.map(|x| Stats::of(&x)),
         cpu_after: cpu_after.map(|x| Stats::of(&x)),
@@ -508,14 +514,16 @@ pub fn run(ctx: &Ctx, runs: usize) -> Result<BenchResult> {
         wall.push(w);
         cpu.push(c);
     }
+    let summary = summarize(&wall, &cpu);
     Ok(BenchResult {
+        wall_samples: wall,
         lang: ctx.state.lang,
         command: ctx.state.command.clone(),
         runs,
         ports,
         output_diff: check.diff(),
         scope: Some(Scope::here()),
-        ..summarize(&wall, &cpu)
+        ..summary
     })
 }
 

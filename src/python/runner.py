@@ -90,30 +90,46 @@ def enc_numpy(v):
             raise Unsupported("ndarray of " + str(v.dtype))
         if v.nbytes > MAX_ARRAY:
             raise Unsupported("ndarray over 1 MiB")
-        a = np.ascontiguousarray(v)
-        return {"$ndarray": [a.dtype.str, list(a.shape), base64.b64encode(a.tobytes()).decode("ascii")]}
+        return {"$ndarray": [v.dtype.str, list(v.shape), base64.b64encode(v.tobytes()).decode("ascii")]}
     if isinstance(v, np.generic) and v.dtype.kind in ARRAY_KINDS:
-        return {"$npscalar": [v.dtype.str, v.item()]}
+        # through enc(): JSON has no NaN or infinity, a float scalar writes them as {"$float": ...}
+        return {"$npscalar": [v.dtype.str, enc(v.item())]}
     raise Unsupported(type(v).__name__)
 
 
 def enc(v):
     if type(v).__module__ == "numpy" and "numpy" in sys.modules:
         return enc_numpy(v)
-    if v is None or isinstance(v, (bool, int, str)):
+    if isinstance(v, str):
+        if not v.isascii():
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:  # os.fsdecode and surrogateescape leave lone surrogates in a str
+                raise Unsupported("str with lone surrogates") from None
+        return v
+    if v is None or isinstance(v, (bool, int)):
         return v
     fields = record_fields(v)
     if fields is not None:  # before tuple: a NamedTuple is one
         cls = type(v)
-        return {"$obj": [cls.__module__, cls.__qualname__, [[f, enc(getattr(v, f))] for f in fields]]}
+        items = []
+        for f in fields:
+            try:
+                x = getattr(v, f)
+            except AttributeError:  # a field=init=False that was never set
+                raise Unsupported("dataclass with an unset field") from None
+            items.append([f, enc(x)])
+        return {"$obj": [cls.__module__, cls.__qualname__, items]}
     if isinstance(v, float):
         return v if math.isfinite(v) else {"$float": repr(v)}
     if isinstance(v, list):
         return [enc(x) for x in v]
     if isinstance(v, tuple):
         return {"$tuple": [enc(x) for x in v]}
-    if isinstance(v, (bytes, bytearray)):
-        return {"$bytes": base64.b64encode(bytes(v)).decode("ascii")}
+    if isinstance(v, bytes):
+        return {"$bytes": base64.b64encode(v).decode("ascii")}
+    if isinstance(v, bytearray):  # replayed as a bytearray too: a port taking one must accept it
+        return {"$bytearray": base64.b64encode(bytes(v)).decode("ascii")}
     if isinstance(v, dict):
         return {"$dict": [[enc(k), enc(x)] for k, x in v.items()]}
     if isinstance(v, (set, frozenset)):
@@ -130,6 +146,8 @@ def dec(v):
             return tuple(dec(i) for i in x)
         if tag == "$bytes":
             return base64.b64decode(x)
+        if tag == "$bytearray":
+            return bytearray(base64.b64decode(x))
         if tag == "$dict":
             return {dec(k): dec(i) for k, i in x}
         if tag == "$set":
@@ -153,7 +171,7 @@ def dec(v):
             return np.frombuffer(base64.b64decode(data), dtype=np.dtype(dtype)).reshape(shape).copy()
         if tag == "$npscalar":
             import numpy as np
-            return np.dtype(x[0]).type(x[1])
+            return np.dtype(x[0]).type(dec(x[1]))
         raise ValueError("unknown tag " + tag)
     return v
 
@@ -192,7 +210,8 @@ def same(a, b, scale=0.0):
         scale = largest(a)
         return len(a) == len(b) and all(same(x, y, scale) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        # the same keys in the same order: the app can iterate, print or json.dumps the dict
+        return list(a) == list(b) and all(same(a[k], b[k]) for k in a)
     return a == b
 
 
@@ -289,7 +308,39 @@ def stop_after(seconds):
     timer = threading.Timer(seconds, fire)
     timer.daemon = True
     timer.start()
-    return lambda: timer.cancel() or bool(fired)
+
+    def stopped():
+        timer.cancel()
+        timer.join()  # a fire() already under way is over, so `fired` is settled
+        return bool(fired)
+
+    return stopped
+
+
+CALL_LIMIT = 2.0  # seconds a call to the original may take on an input fast-anything made up
+
+
+def call_limited(original, args, kwargs, left):
+    """original(*args, **kwargs) for an input fast-anything made up, as a TimeoutError when it takes
+    longer than CALL_LIMIT (or than `left` seconds of the derivation budget, if that's sooner): an input
+    the original never returns on (`while n:` with n = -1) isn't a fair test, and verify must not wait for
+    it forever. Only Python code is interrupted; a native call that never returns still blocks."""
+    stopped = stop_after(min(CALL_LIMIT, max(left, 0.25)))
+    fired = False
+    try:
+        try:
+            return original(*args, **kwargs)
+        finally:
+            fired = stopped()
+            if fired:  # it may have returned just as it was interrupted: let that interrupt land here
+                try:
+                    time.sleep(0.05)
+                except KeyboardInterrupt:
+                    pass
+    except KeyboardInterrupt:
+        if not fired and not stopped():
+            raise  # the user's Ctrl+C, not ours
+        raise TimeoutError("took too long") from None
 
 
 def run_target(kind, target, rest):
@@ -674,6 +725,14 @@ def describe(path, line, name, entry, base):
         blockers.append("nested function")
     if isinstance(node, ast.AsyncFunctionDef):
         blockers.append("async")
+    for d in node.decorator_list:
+        if kind == "method" and isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod"):
+            continue
+        # lru_cache, functools.wraps wrappers, @njit ...: the port would replace the decorator's work too,
+        # and the recording sees the wrapper's calls, not the function's
+        text = ast.unparse(d)
+        blockers.append("decorated with @%s: the port would replace the decorator too" % (
+            text if len(text) <= 40 else text[:39] + "…"))
 
     args = node.args
     if args.vararg or args.kwarg:
@@ -786,6 +845,12 @@ def describe(path, line, name, entry, base):
     if returns is None or any(p["annotation"] is None for p in params):
         warnings.append("missing type hints, types are inferred from recorded calls")
         factor *= 0.9
+    # *args and **kwargs come after the hint check: their annotation is the type of each item, not of the
+    # tuple or dict the function receives, so they never count as missing hints.
+    if args.vararg:
+        params.insert(len(positional), {"name": args.vararg.arg, "annotation": None, "splat": True})
+    if args.kwarg:
+        params.append({"name": args.kwarg.arg, "annotation": None, "kwsplat": True})
 
     # dataclasses and NamedTuples from this file that the signature uses, with their fields
     names = {n.id for p in [node.returns] + [a.annotation for a in positional + args.kwonlyargs] if p is not None
@@ -812,15 +877,21 @@ def describe(path, line, name, entry, base):
 
 
 def project_relative(root, path):
-    try:
-        rel = os.path.relpath(os.path.abspath(path), root)
-    except ValueError:
-        return None
-    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        return None
-    if any(part in SKIP_DIRS for part in rel.split(os.sep)[:-1]):
-        return None
-    return rel
+    # the supplied root and the recorded source path can spell the same directory
+    # differently (a symbolic link alias vs its resolved path, #199): try the spellings
+    # as given first, then fall back to comparing their canonical forms
+    candidates = [(root, os.path.abspath(path)), (os.path.realpath(root), os.path.realpath(path))]
+    for base, candidate in candidates:
+        try:
+            rel = os.path.relpath(candidate, base)
+        except ValueError:
+            continue
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            continue
+        if any(part in SKIP_DIRS for part in rel.split(os.sep)[:-1]):
+            return None
+        return rel
+    return None
 
 
 # ------------------------------------------------------------------ modes
@@ -835,13 +906,30 @@ def cmd_profile(job, argv):
     prof = cProfile.Profile()
     sys.modules["_fast_anything_state"] = ChildState("profile", os.environ.get("FAST_ANYTHING_CHILDREN", ""), inherited=prof)
     stopped = stop_after(job["duration"]) if job.get("duration") else None
+    keep_failed = job.get("keep_failed")
+    failure = None
     start = time.perf_counter()
     prof.enable()
     try:
         run_target(kind, target, rest)
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit) as e:
         if not (stopped and stopped()):
-            raise  # the app's own, not the one --duration sent
+            clean_exit = isinstance(e, SystemExit) and e.code in (None, 0)
+            if not keep_failed or clean_exit:
+                raise  # the app's own, not the one --duration sent
+            if isinstance(e, KeyboardInterrupt):
+                failure = "was interrupted"
+            elif isinstance(e.code, int):
+                failure = f"exited with status {e.code}"
+            else:
+                failure = f"exited with {e.code!r}"
+    except Exception as e:
+        if not keep_failed:
+            raise
+        import traceback
+
+        traceback.print_exc()
+        failure = f"raised {type(e).__name__}"
     finally:
         prof.disable()
         if stopped:
@@ -878,7 +966,10 @@ def cmd_profile(job, argv):
     except ValueError:
         base_rel = base
     with open(job["out"], "w", encoding="utf-8") as f:
-        json.dump({"wall": wall, "base": base_rel, "functions": functions}, f)
+        out = {"wall": wall, "base": base_rel, "functions": functions}
+        if failure:
+            out["notes"] = [f"the app {failure}; this profile comes from a failed run (--keep-failed), so it may cover only part of the work"]
+        json.dump(out, f)
 
 
 class Recorder:
@@ -897,6 +988,16 @@ class Recorder:
         else:
             self.kept[slot % self.limit] = case
 
+    def skip(self, e):
+        """A call that couldn't be recorded. Whatever went wrong, the app being recorded must not notice."""
+        self.skipped += 1
+        if isinstance(e, Unsupported):
+            self.unsupported.add(str(e))
+        elif isinstance(e, RecursionError):
+            self.unsupported.add("value nested too deeply or containing itself")
+        else:
+            self.unsupported.add(type(e).__name__)
+
     def wrap(self, original):
         @functools.wraps(original)
         def recorder(*args, **kwargs):
@@ -906,9 +1007,8 @@ class Recorder:
             if slot < self.limit:
                 try:  # encode before the call, in case the function mutates its arguments
                     case = {"args": enc(list(args)), "kwargs": {k: enc(v) for k, v in kwargs.items()}}
-                except Unsupported as e:
-                    self.skipped += 1
-                    self.unsupported.add(str(e))
+                except Exception as e:
+                    self.skip(e)
             try:
                 result = original(*args, **kwargs)
             except Exception as e:
@@ -920,16 +1020,16 @@ class Recorder:
                 try:
                     if enc(list(args)) != case["args"] or {k: enc(v) for k, v in kwargs.items()} != case["kwargs"]:
                         self.mutates = True
-                except Unsupported:
+                except Exception:
                     pass
                 try:
                     case["result"] = enc(result)
                     self.store(slot, case)
-                except Unsupported as e:
-                    self.skipped += 1
-                    self.unsupported.add(str(e))
+                except Exception as e:
+                    self.skip(e)
             return result
 
+        recorder._fast_anything_recorder = True  # after wraps(), which copies the original's attributes
         return recorder
 
     def install(self, job, main_module=None):
@@ -946,7 +1046,8 @@ class Recorder:
             module = importlib.import_module(job["module"])
         owner = getattr(module, job["owner"]) if job.get("owner") else module
         original = getattr(owner, job["func"])
-        if not hasattr(original, "__wrapped__"):
+        # not `__wrapped__`: functools.wraps decorators and lru_cache have one too, and they still need recording
+        if getattr(original, "_fast_anything_recorder", False) is not True:
             wrapped = self.wrap(original)
             setattr(owner, job["func"], staticmethod(wrapped) if job.get("owner") else wrapped)
             # Packages often re-export submodule functions in __init__.py (e.g. `from .core import f`),
@@ -987,9 +1088,19 @@ class Recorder:
                             pass
 
     def write(self, out, meta):
+        kept, lines = [], []
+        for case in self.kept:
+            try:  # one call that isn't valid JSON must not cost the others
+                line = json.dumps(case, ensure_ascii=False, allow_nan=False) + "\n"
+                line.encode("utf-8")
+            except Exception as e:
+                self.skip(e)
+                continue
+            kept.append(case)
+            lines.append(line)
+        self.kept = kept
         with open(out, "w", encoding="utf-8") as f:
-            for case in self.kept:
-                f.write(json.dumps(case, ensure_ascii=False) + "\n")
+            f.writelines(lines)
         with open(meta, "w", encoding="utf-8") as f:
             json.dump({"calls": self.calls, "kept": len(self.kept), "skipped": self.skipped,
                        "unsupported": sorted(self.unsupported), "mutates": self.mutates}, f)
@@ -1090,6 +1201,11 @@ def cmd_record(job, argv):
 
 def cmd_verify(job, _argv):
     os.environ[DISABLE_ENV] = "1"
+    if os.name != "nt":
+        import signal
+
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:  # run as a background job: call_limited needs SIGINT
+            signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.path.insert(0, job["base"])
     sys.path.insert(0, job["libdir"])
     fast = getattr(importlib.import_module(job["ext"]), job["func"])
@@ -1169,7 +1285,7 @@ def is_array(value):
 def variants(value, rng):
     """Smaller versions of a list/str/bytes/tuple argument (or an array, along its first axis): empty,
     tiny, and random slices."""
-    if not (isinstance(value, (list, tuple, str, bytes)) or is_array(value)) or len(value) < 2 or record_fields(value) is not None:
+    if not (isinstance(value, (list, tuple, str, bytes, bytearray)) or is_array(value)) or len(value) < 2 or record_fields(value) is not None:
         return []
     n = len(value)
     out = []
@@ -1199,8 +1315,9 @@ def edges(value):
         mid = len(value) // 2
         return [value[:mid] + NON_ASCII[0] + value[mid:], value + NON_ASCII[1], NON_ASCII[2] + value,
                 value + NON_ASCII[3], ""]
-    if isinstance(value, bytes):
-        return [b"", value + b"\x00", b"\xff" + value]
+    if isinstance(value, (bytes, bytearray)):
+        kind = type(value)  # a bytearray stays one: b"\xff" + bytearray(...) would be bytes
+        return [kind(), value + kind(b"\x00"), kind(b"\xff") + value]
     if is_array(value):
         if value.ndim != 1 or value.dtype.kind not in "iuf" or not len(value):
             return []
@@ -1224,7 +1341,7 @@ def small(value):
         return value
     if isinstance(value, (list, tuple)) or is_array(value):
         return value[:8]
-    if isinstance(value, (str, bytes)):
+    if isinstance(value, (str, bytes, bytearray)):
         return value[:64]
     return value
 
@@ -1235,7 +1352,7 @@ def bigger(value, factor):
         if not len(value) or len(value) * factor > BIG:
             return None
         return sys.modules["numpy"].concatenate([value] * factor)
-    if not isinstance(value, (list, tuple, str, bytes)) or not value or len(value) * factor > BIG:
+    if not isinstance(value, (list, tuple, str, bytes, bytearray)) or not value or len(value) * factor > BIG:
         return None
     if record_fields(value) is not None:
         return None
@@ -1260,11 +1377,11 @@ def derive_edges(original, cases, budget, limit):
                 return None
             seen.add(key)
             t = time.perf_counter()
-            result = original(*copy.deepcopy(args), **copy.deepcopy(kwargs))
+            result = call_limited(original, copy.deepcopy(args), copy.deepcopy(kwargs), left())
             took = time.perf_counter() - t
             encoded["result"] = enc(result)
-        except Exception:
-            return None  # outside the function's domain: not a fair test
+        except Exception:  # includes a TimeoutError: outside the function's domain, not a fair test
+            return None
         encoded["derived"] = "edge"
         derived.append(encoded)
         return took
@@ -1285,7 +1402,7 @@ def derive_edges(original, cases, budget, limit):
             grown.add(i)
             try:
                 t = time.perf_counter()
-                original(*copy.deepcopy(base), **copy.deepcopy(kwargs))
+                call_limited(original, copy.deepcopy(base), copy.deepcopy(kwargs), left())
                 took = time.perf_counter() - t
             except Exception:
                 continue
@@ -1309,7 +1426,7 @@ def derive_edges(original, cases, budget, limit):
             grown.add(("kw", k))
             try:
                 t = time.perf_counter()
-                original(*copy.deepcopy(base), **copy.deepcopy(kwargs))
+                call_limited(original, copy.deepcopy(base), copy.deepcopy(kwargs), left())
                 took = time.perf_counter() - t
             except Exception:
                 continue
@@ -1333,6 +1450,10 @@ def derive(original, cases, budget, limit):
     rng = random.Random(0xFA57)
     derived, seen, start = edge_cases, set(), time.perf_counter()
     limit += len(edge_cases)
+
+    def left():
+        return budget - (time.perf_counter() - start)
+
     for case in cases:
         if "raises" in case:
             continue
@@ -1350,7 +1471,7 @@ def derive(original, cases, budget, limit):
                     if key in seen:
                         continue
                     seen.add(key)
-                    result = original(*copy.deepcopy(new_args), **copy.deepcopy(kwargs))
+                    result = call_limited(original, copy.deepcopy(new_args), copy.deepcopy(kwargs), left())
                     encoded["result"] = enc(result)
                 except Exception:
                     continue  # outside the function's domain: not a fair test
@@ -1368,7 +1489,7 @@ def derive(original, cases, budget, limit):
                     if key in seen:
                         continue
                     seen.add(key)
-                    result = original(*copy.deepcopy(args), **copy.deepcopy(new_kw))
+                    result = call_limited(original, copy.deepcopy(args), copy.deepcopy(new_kw), left())
                     encoded["result"] = enc(result)
                 except Exception:
                     continue  # outside the function's domain: not a fair test

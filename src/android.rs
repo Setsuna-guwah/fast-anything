@@ -427,11 +427,22 @@ pub struct Evidence {
     pub doc: Value,
 }
 
-/// Every .fast/android/*/report.json, by folder name.
 pub fn load(fast: &Path) -> Result<Vec<Evidence>> {
-    let Ok(dirs) = fs::read_dir(fast.join("android")) else { return Ok(vec![]) };
-    let mut paths: Vec<PathBuf> =
-        dirs.filter_map(|d| d.ok()).map(|d| d.path().join("report.json")).filter(|p| p.is_file()).collect();
+    let mut dirs = vec![fast.join("android")];
+    let mut paths = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let report = path.join("report.json");
+            if report.is_file() {
+                paths.push(report);
+            }
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
     paths.sort();
     paths
         .into_iter()
@@ -688,6 +699,19 @@ Janky frames: 1 (100.00%)
         );
         let loaded = load(&dir.join(".fast")).unwrap();
         assert_eq!((loaded.len(), &loaded[0].doc), (1, &doc));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_finds_captures_in_nested_output_folders() {
+        let dir = project("nested-out");
+        let fast = dir.join(".fast");
+        let imp = import_of(Format::Gfxinfo, input(&dir, "capture.txt", GFXINFO), meta());
+        let direct = import(&dir, &imp).unwrap();
+        let nested = import(&dir, &Import { out: Some(fast.join("android/pixel/baseline")), ..imp }).unwrap();
+
+        let report = crate::pipeline::report(&dir, true).unwrap();
+        assert_eq!(report.android, [direct.report, nested.report]);
         let _ = fs::remove_dir_all(&dir);
     }
 

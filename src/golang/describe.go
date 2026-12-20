@@ -78,11 +78,29 @@ func first(xs []string, n int) string {
 	return strings.Join(xs, ", ")
 }
 
+// What the files of one package (a folder and a package name) declare at the top level, between them:
+// a function in one file calls the functions and writes the variables of the others.
+type pkgKey struct{ dir, name string }
+
+type pkgScope struct {
+	funcs, vars map[string]bool
+}
+
+type parsedFile struct {
+	path, pkg string
+	src       []byte
+	file      *ast.File
+	scope     *pkgScope
+}
+
 func main() {
 	root, out := os.Args[1], os.Args[2]
 	mod := modulePath(root)
 	fset := token.NewFileSet()
 	fns := []Fn{}
+	files := []parsedFile{}
+	scopes := map[pkgKey]*pkgScope{}
+	// first pass: read every file, so that the second sees the whole package
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -113,38 +131,72 @@ func main() {
 				pkg = mod + "/" + filepath.ToSlash(rel)
 			}
 		}
-		funcs, vars := map[string]bool{}, map[string]bool{}
+		key := pkgKey{filepath.Dir(p), f.Name.Name}
+		scope := scopes[key]
+		if scope == nil {
+			scope = &pkgScope{funcs: map[string]bool{}, vars: map[string]bool{}}
+			scopes[key] = scope
+		}
 		for _, decl := range f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Recv == nil {
-					funcs[d.Name.Name] = true
+					scope.funcs[d.Name.Name] = true
 				}
 			case *ast.GenDecl:
 				if d.Tok == token.VAR {
 					for _, s := range d.Specs {
 						for _, n := range s.(*ast.ValueSpec).Names {
-							vars[n.Name] = true
+							if n.Name != "_" {
+								scope.vars[n.Name] = true
+							}
 						}
 					}
 				}
 			}
 		}
-		for _, decl := range f.Decls {
+		files = append(files, parsedFile{path: p, pkg: pkg, src: src, file: f, scope: scope})
+		return nil
+	})
+	// second pass: describe each function against its whole package
+	for _, pf := range files {
+		for _, decl := range pf.file.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
 				continue
 			}
-			fns = append(fns, describe(fset, src, p, pkg, f.Name.Name, fd, funcs, vars))
+			fns = append(fns, describe(fset, pf.src, pf.path, pf.pkg, pf.file.Name.Name, fd, pf.scope.funcs, pf.scope.vars))
 		}
-		return nil
-	})
+	}
 	data, _ := json.Marshal(fns)
 	os.WriteFile(out, data, 0o644)
 }
 
+// The variable a store lands on: m[k] = v, g.f = v, *p = v, (x) = v and copy(buf[:n], s) all change x.
+func rootIdent(e ast.Expr) *ast.Ident {
+	for {
+		switch x := e.(type) {
+		case *ast.Ident:
+			return x
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.SliceExpr:
+			e = x.X
+		default:
+			return nil
+		}
+	}
+}
+
 func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *ast.FuncDecl, funcs, vars map[string]bool) Fn {
 	name := fd.Name.Name
+	locals := map[string]bool{}
 	fn := Fn{Package: pkg, PkgName: pkgName, Path: path, Name: name, Blockers: []string{}, Warnings: []string{}, Calls: []string{}, Params: []Param{}}
 	fn.Symbol = pkg + "." + name
 	if fd.Recv != nil && len(fd.Recv.List) > 0 {
@@ -155,6 +207,9 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 			fn.Symbol = pkg + "." + recv + "." + name
 		}
 		fn.Blockers = append(fn.Blockers, "method (plain functions only for now)")
+		for _, n := range fd.Recv.List[0].Names {
+			locals[n.Name] = true
+		}
 	}
 	if name == "main" || name == "init" {
 		fn.Blockers = append(fn.Blockers, "the entry point")
@@ -162,19 +217,21 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 	if fd.Type.TypeParams != nil && len(fd.Type.TypeParams.List) > 0 {
 		fn.Blockers = append(fn.Blockers, "generic function")
 	}
-	locals := map[string]bool{}
 	for _, field := range fd.Type.Params.List {
 		t := types.ExprString(field.Type)
 		// variadic: a slice inside the function, passed on with ... (the port takes a Vec)
 		if !supported(strings.TrimPrefix(t, "...")) {
 			fn.Blockers = append(fn.Blockers, "takes a "+t)
 		}
-		if len(field.Names) == 0 {
-			fn.Blockers = append(fn.Blockers, "has unnamed parameters")
-		}
+		// a blank parameter can't be passed on by name: it counts as unnamed
+		unnamed := len(field.Names) == 0
 		for _, n := range field.Names {
 			fn.Params = append(fn.Params, Param{Name: n.Name, Annotation: t})
 			locals[n.Name] = true
+			unnamed = unnamed || n.Name == "_"
+		}
+		if unnamed {
+			fn.Blockers = append(fn.Blockers, "has unnamed parameters")
 		}
 	}
 	// result types, one per result (named results are locals of the function too)
@@ -216,6 +273,11 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 		}
 	}
 	writesGlobal, goroutines, channels := false, false, false
+	// whether storing into e changes a package-level variable (not one that a local of the same name hides)
+	writes := func(e ast.Expr) bool {
+		id := rootIdent(e)
+		return id != nil && vars[id.Name] && !locals[id.Name]
+	}
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.GoStmt:
@@ -228,11 +290,33 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 			}
 		case *ast.AssignStmt:
 			for _, l := range x.Lhs {
-				if id, ok := l.(*ast.Ident); ok {
-					if x.Tok == token.DEFINE {
+				if x.Tok == token.DEFINE {
+					if id, ok := l.(*ast.Ident); ok {
 						locals[id.Name] = true
-					} else if vars[id.Name] && !locals[id.Name] {
-						writesGlobal = true
+					}
+				} else if writes(l) {
+					writesGlobal = true
+				}
+			}
+		case *ast.RangeStmt:
+			for _, e := range []ast.Expr{x.Key, x.Value} {
+				if e == nil {
+					continue
+				}
+				if id, ok := e.(*ast.Ident); ok && x.Tok == token.DEFINE {
+					locals[id.Name] = true
+				} else if x.Tok == token.ASSIGN && writes(e) {
+					writesGlobal = true
+				}
+			}
+		case *ast.FuncLit:
+			// a closure's parameters and results hide package-level names too
+			for _, list := range []*ast.FieldList{x.Type.Params, x.Type.Results} {
+				if list != nil {
+					for _, field := range list.List {
+						for _, id := range field.Names {
+							locals[id.Name] = true
+						}
 					}
 				}
 			}
@@ -241,7 +325,7 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 				locals[id.Name] = true
 			}
 		case *ast.IncDecStmt:
-			if id, ok := x.X.(*ast.Ident); ok && vars[id.Name] && !locals[id.Name] {
+			if writes(x.X) {
 				writesGlobal = true
 			}
 		case *ast.CallExpr:
@@ -260,6 +344,10 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 			case *ast.Ident:
 				if f.Name == "println" || f.Name == "print" || f.Name == "panic" && false {
 					add(&io, f.Name)
+				}
+				// the builtins that change what their first argument holds
+				if (f.Name == "delete" || f.Name == "copy" || f.Name == "clear") && len(x.Args) > 0 && !funcs[f.Name] && !locals[f.Name] && writes(x.Args[0]) {
+					writesGlobal = true
 				}
 				if funcs[f.Name] && f.Name != name {
 					add(&helpers, f.Name)

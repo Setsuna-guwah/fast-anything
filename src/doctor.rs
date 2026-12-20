@@ -45,6 +45,7 @@ fn minimum(name: &str) -> &'static [u32] {
         "pwsh" => &[5, 1],
         "bun" => &[1],
         "deno" => &[2],
+        "swift" => &[6],
         _ => &[],
     }
 }
@@ -203,9 +204,33 @@ pub fn check() -> Report {
             need: ADB_NOT_USED,
             hint: "https://developer.android.com/tools/adb",
         },
+        Check {
+            name: "swift",
+            found: version("swift", &["--version"]),
+            need: "for SwiftPM apps (Swift 6+)",
+            hint: "https://www.swift.org/install/",
+        },
+        Check {
+            name: "xcodebuild",
+            found: version("xcodebuild", &["-version"]),
+            need: "for Xcode macOS app schemes",
+            hint: "https://developer.apple.com/xcode/",
+        },
+        Check {
+            name: "nvcc",
+            found: version("nvcc", &["--version"]),
+            need: "to build and profile CUDA apps with the original GPU kernels",
+            hint: "https://developer.nvidia.com/cuda-downloads",
+        },
+        Check {
+            name: "nsys",
+            found: version("nsys", &["--version"]),
+            need: "to measure CUDA kernels and transfers separately from host profiling",
+            hint: "https://developer.nvidia.com/nsight-systems",
+        },
     ];
     let tools: Vec<Tool> = checks.into_iter().map(Check::into_tool).collect();
-    let ready_to_scan = tools[1..13].iter().any(|t| t.ok);
+    let ready_to_scan = tools.iter().any(|t| t.ok && !matches!(t.name, "cargo" | "claude" | "codex" | "adb" | "nsys"));
     let ready_to_port = tools[0].ok;
     Report { ready_to_scan, ready_to_port, tools }
 }
@@ -215,7 +240,7 @@ const ADB_NOT_USED: &str = "for scan --android: ranks an Android app's methods w
 pub fn ensure_ready(report: &Report) -> Result<()> {
     ensure!(
         report.ready_to_scan,
-        "install Python, Node.js (or Bun, Deno), Ruby, Java, Go, PHP, .NET, R, PowerShell or a C compiler"
+        "install Python, Node.js (or Bun, Deno), Ruby, Java, Go, PHP, .NET, R, PowerShell, Swift, nvcc or a C compiler"
     );
     Ok(())
 }

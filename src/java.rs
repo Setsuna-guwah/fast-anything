@@ -321,6 +321,24 @@ fn closed(_: &Path) -> bool {
     true
 }
 
+/// Silences Flight Recorder's startup messages, except when it fails to start.
+const QUIET_STARTUP: &str = "-Xlog:jfr+startup=error";
+
+/// How many frames of each stack `jfr print` keeps. Its default is 5, which loses every caller that
+/// sits further up than that (streams, comparators, recursion); Flight Recorder records up to 64.
+const STACK_DEPTH: &str = "64";
+
+/// The option that starts Flight Recorder, writing one recording per JVM into `dir`.
+fn recording_option(dir: &Path, window: &str) -> String {
+    format!("-XX:StartFlightRecording:filename={}/%p.jfr,settings=profile{window}", util::forward_slashes(dir))
+}
+
+/// `JAVA_TOOL_OPTIONS` for a build: what was there, then the recording. The JVM splits the variable
+/// on spaces unless the option is quoted, and the recording's path may hold some.
+fn tool_options(existing: &str, record: &str) -> String {
+    format!("{existing} \"{record}\" {QUIET_STARTUP}").trim().to_string()
+}
+
 /// Profile the app with Flight Recorder and rank the methods `describe` finds in its sources
 /// (given the JDK that runs the build). `duration`: stop the app after that many seconds.
 pub(crate) fn profile_with(
@@ -338,17 +356,15 @@ pub(crate) fn profile_with(
     // with --duration, the recording also ends (and is written) on its own after that long: where
     // the app can't be asked to close (a console app on Windows), it's then stopped without losing it
     let window = duration.map(|d| format!(",duration={}s", d.ceil() as u64)).unwrap_or_default();
-    let flags = format!(
-        "-XX:StartFlightRecording:filename={}/%p.jfr,settings=profile{window} -Xlog:jfr+startup=error",
-        util::forward_slashes(&jfr_dir)
-    );
+    let record = recording_option(&jfr_dir, &window);
     let mut cmd = if build { app_command(program, args) } else { Command::new(program) };
     if build {
         // every JVM the build starts (Maven's own, Gradle's forked app) records itself
         let existing = std::env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
-        cmd.env("JAVA_TOOL_OPTIONS", format!("{existing} {flags}").trim());
+        cmd.env("JAVA_TOOL_OPTIONS", tool_options(&existing, &record));
     } else {
-        cmd.args(flags.split(' ')).args(args);
+        // one argument each: the project's path may hold spaces
+        cmd.arg(&record).arg(QUIET_STARTUP).args(args);
     }
     let started = Instant::now();
     // asked to close (SIGTERM) at the end, the JVM runs its shutdown hooks and writes the recording
@@ -366,7 +382,9 @@ pub(crate) fn profile_with(
     let mut unreadable = None;
     for f in fs::read_dir(&jfr_dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jfr")) {
         let printed = output(
-            Command::new(tool(&java, "jfr")).args(["print", "--events", "jdk.ExecutionSample", "--json"]).arg(&f),
+            Command::new(tool(&java, "jfr"))
+                .args(["print", "--events", "jdk.ExecutionSample", "--stack-depth", STACK_DEPTH, "--json"])
+                .arg(&f),
             "jfr",
         )?;
         if !printed.status.success() {
@@ -374,16 +392,17 @@ pub(crate) fn profile_with(
             unreadable.get_or_insert_with(|| tail(&combined(&printed), 10));
             continue;
         }
-        let recording: Value = serde_json::from_slice(&printed.stdout).context("parsing the flight recording")?;
-        if let Some(list) = recording["recording"]["events"].as_array() {
-            events.extend(list.iter().cloned());
+        let mut recording: Value = serde_json::from_slice(&printed.stdout).context("parsing the flight recording")?;
+        // the events are moved out, not cloned: a long recording is a lot of JSON
+        let list = recording.get_mut("recording").and_then(|r| r.get_mut("events")).map(Value::take);
+        if let Some(Value::Array(list)) = list {
+            events.extend(list);
         }
     }
     if let (true, Some(log)) = (events.is_empty(), unreadable) {
         bail!("reading the flight recording failed:\n{log}");
     }
     ensure!(!events.is_empty(), "no flight recording was written: did a JVM run the app?");
-    let recording = serde_json::json!({ "recording": { "events": events } });
 
     let methods = describe(&java)?;
     let mut by_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
@@ -391,7 +410,7 @@ pub(crate) fn profile_with(
         by_name.entry((m.class.clone(), m.name.clone())).or_default().push(i);
     }
     let (mut total, mut own, mut incl) = (0u64, HashMap::<usize, u64>::new(), HashMap::<usize, u64>::new());
-    for ev in recording["recording"]["events"].as_array().map(Vec::as_slice).unwrap_or_default() {
+    for ev in &events {
         let Some(frames) = ev["values"]["stackTrace"]["frames"].as_array() else { continue };
         if frames.is_empty() {
             continue;
@@ -603,7 +622,10 @@ pub(crate) fn declared_release(root: &Path) -> Option<u32> {
             "jvmToolchain(",
         ] {
             for (i, _) in text.match_indices(key) {
-                if let Some(n) = num(&text[i + key.len()..(i + key.len() + 12).min(text.len())]) {
+                // a window of 12 characters, not bytes: the text after it may be non-ASCII
+                let rest = &text[i + key.len()..];
+                let end = rest.char_indices().nth(12).map_or(rest.len(), |(k, _)| k);
+                if let Some(n) = num(&rest[..end]) {
                     found.push(n);
                 }
             }
@@ -844,6 +866,80 @@ mod tests {
     }
 
     #[test]
+    fn only_increments_and_decrements_write_a_static_field() {
+        if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no java on PATH, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-java-unary-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let app = "public class App {\n    static final int MASK = 0xFF;\n    static final boolean DEBUG = false;\n    static final double EPS = 1e-9;\n    static int counter;\n\n    static int mix(int x) {\n        int s = 0;\n        for (int i = 0; i < x; i++) {\n            if (!DEBUG) s += (x ^ i) & ~MASK;\n            s += (int) -EPS + (+MASK);\n        }\n        return s;\n    }\n\n    static int bump(int x) {\n        counter++;\n        return x + counter;\n    }\n\n    static int drop(int x) {\n        return x - --counter;\n    }\n\n    public static void main(String[] args) {\n        System.out.println(mix(3) + bump(1) + drop(1));\n    }\n}\n";
+        fs::write(dir.join("App.java"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let found = describe(&ctx, "java", &[dir.join("App.java")]);
+        let _ = fs::remove_dir_all(&dir);
+        let found = found.unwrap();
+        let by = |n: &str| found.iter().find(|m| m.name == n).unwrap();
+        // reading a field (!DEBUG, ~MASK, -EPS, +MASK) isn't writing it
+        assert!(by("mix").blockers.is_empty(), "{:?}", by("mix").blockers);
+        for name in ["bump", "drop"] {
+            assert!(by(name).blockers.contains(&"writes static fields".to_string()), "{name}: {:?}", by(name).blockers);
+        }
+    }
+
+    #[test]
+    fn a_recording_path_with_spaces_reaches_the_jvm_whole() {
+        let record = recording_option(Path::new("C:\\Users\\First Last\\app\\.fast\\jfr"), ",duration=5s");
+        assert_eq!(
+            record,
+            "-XX:StartFlightRecording:filename=C:/Users/First Last/app/.fast/jfr/%p.jfr,settings=profile,duration=5s"
+        );
+        assert_eq!(tool_options("", &record), format!("\"{record}\" -Xlog:jfr+startup=error"));
+        assert_eq!(tool_options("-Xmx1g", &record), format!("-Xmx1g \"{record}\" -Xlog:jfr+startup=error"));
+
+        if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no java on PATH, skipping");
+            return;
+        }
+        // a build hands the options to its JVMs in JAVA_TOOL_OPTIONS, where a space splits an option
+        let dir = std::env::temp_dir().join(format!("fa-java sp ace-test-{}", std::process::id())).join("jfr");
+        fs::create_dir_all(&dir).unwrap();
+        let run = Command::new("java")
+            .arg("-version")
+            .env("JAVA_TOOL_OPTIONS", tool_options("", &recording_option(&dir, "")))
+            .output()
+            .unwrap();
+        let written = recordings_written(&dir);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success(), "{said}");
+        assert!(written, "no recording in the folder with spaces: {said}");
+    }
+
+    #[test]
+    fn callers_far_above_the_hot_leaf_are_credited_in_a_path_with_spaces() {
+        if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no java on PATH, skipping");
+            return;
+        }
+        let tmp = std::env::temp_dir();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-java deep test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // total sits 13 frames above the loop that burns the time: jfr print's own default keeps 5
+        let app = "public class App {\n    static long leaf(int n) {\n        long s = 0;\n        for (int i = 0; i < n; i++) s += (long) i * i % 7;\n        return s;\n    }\n\n    static long down(int d, int n) {\n        return d == 0 ? leaf(n) : down(d - 1, n);\n    }\n\n    static long total(int n) {\n        return down(12, n);\n    }\n\n    public static void main(String[] args) {\n        long end = System.nanoTime() + 2_000_000_000L, sink = 0;\n        while (System.nanoTime() < end) sink += total(1_000_000);\n        System.out.println(sink);\n    }\n}\n";
+        fs::write(dir.join("App.java"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let p = profile(&ctx, "java", &["App.java".into()], None);
+        let _ = fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        let cum = |n: &str| p.functions.iter().find(|f| f.name == n).map_or(0.0, |f| f.cumtime);
+        assert!(cum("total") > 0.0, "{:?}", p.functions.iter().map(|f| (&f.name, f.cumtime)).collect::<Vec<_>>());
+        assert!(cum("total") >= cum("leaf") * 0.5, "total {} leaf {}", cum("total"), cum("leaf"));
+    }
+
+    #[test]
     fn duration_stops_an_app_that_runs_until_closed() {
         if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
             eprintln!("no java on PATH, skipping");
@@ -860,8 +956,9 @@ mod tests {
         let ctx = Ctx::open(&dir).unwrap();
         let started = Instant::now();
         // the window starts with the JVM, and `java App.java` compiles the source inside it: that
-        // takes longer on Windows and on macOS runners
-        let window = if cfg!(target_os = "linux") { 3.0 } else { 8.0 };
+        // takes longer on Windows and on macOS runners, and on a busy Linux runner a 3 s window ended before
+        // the JVM had sampled anything
+        let window = if cfg!(target_os = "linux") { 6.0 } else { 8.0 };
         let p = profile(&ctx, "java", &["App.java".into()], Some(window));
         let took = started.elapsed().as_secs_f64();
         let _ = fs::remove_dir_all(&dir);
@@ -900,5 +997,23 @@ mod tests {
         std::fs::write(dir.join("build.gradle.kts"), "tasks.withType<JavaCompile> { options.release = 25 }").unwrap();
         assert_eq!(declared_release(&dir), Some(25));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_file_with_non_ascii_text_still_declares_its_release() {
+        let dir = std::env::temp_dir().join(format!("fa-release-utf8-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // the 12 bytes after the key end inside the second character of the comment
+        fs::write(dir.join("build.gradle.kts"), "kotlin { jvmToolchain(17) // \u{4f7f}\u{7528}JDK17 }").unwrap();
+        let release = declared_release(&dir);
+        fs::write(
+            dir.join("build.gradle.kts"),
+            "kotlin { jvmToolchain(\u{4f7f}\u{7528}\u{4f7f}\u{7528}\u{4f7f}\u{7528}) }",
+        )
+        .unwrap();
+        let none = declared_release(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(release, Some(17));
+        assert_eq!(none, None);
     }
 }

@@ -14,6 +14,8 @@
 | Go 1.22+ | `go run .` | C entry point (cgo, or syscall on Windows) |
 | PHP 8.1+ | `php app.php` | C entry point through the FFI extension |
 | C / C++ | `clang`, `gcc`, `icx` | C entry point, typed |
+| CUDA host code | `nvcc -O2 -std=c++17 app.cu` | C entry point for deterministic host functions |
+| Swift 6+ | `swift run -c release PRODUCT`, `xcodebuild -scheme SCHEME` on macOS | C entry point through a dynamically loaded Rust library |
 | C# / .NET 8+ | `dotnet run -c Release` | C entry point through P/Invoke |
 | R 4.0+ | `Rscript app.R` | C entry point through `.C()` |
 | PowerShell 7+ / Windows PowerShell 5.1 | `pwsh app.ps1`, `powershell -File app.ps1` | C entry point through a compiled C# bridge |
@@ -27,7 +29,7 @@ The languages asked for in [#193](https://github.com/EL4CTEO/fast-anything/issue
 | PowerShell | **shipped in 1.5.0** | interpreted and slow in loops, so ports win big; functions can be swapped at run time |
 | Lua (LuaJIT) | next | its FFI is built in and functions can be swapped at run time, like PowerShell's |
 | Dart / Flutter | considering | `dart:ffi` can call the port; functions can't be swapped at run time, so it needs source rewriting like Kotlin's |
-| Swift, Objective-C | considering | both call C directly; needs Swift Package Manager and Xcode build integration |
+| Objective-C | considering | needs an Objective-C source and runtime adapter |
 | Scala, Groovy, Clojure | considering | they run on the JVM, where the Java bridge already works; each needs its own reader and recorder |
 | F#, VB.NET | considering | they run on .NET, where the C# bridge already works; each needs its own reader and recorder |
 | Julia | considering | `ccall` is built in, but Julia already compiles to native code, so a port wins little |
@@ -36,11 +38,35 @@ The languages asked for in [#193](https://github.com/EL4CTEO/fast-anything/issue
 | Android NDK / JNI | considering | `scan --android` ranks an app's methods on the device today; porting them needs per-ABI builds packaged into the APK |
 | Zig, Nim, D, Crystal, V, Fortran, Haskell, OCaml | not planned | they compile to native code already: a Rust port of the same loop rarely wins, and verify would say so |
 | Bash, POSIX sh, Zsh, Fish, Batch | not planned | shell functions work on processes and text streams and have no way to call into a library |
-| CUDA | not planned | kernels run on the GPU; a Rust port would move the work to the CPU and make it slower |
+| Rust functions in CUDA kernels | experimental | compile explicit Rust device code and link it into a CUDA kernel wrapper |
 | Assembly, COBOL | not planned | no profiler-and-recorder story that would give verified ports |
-| CMake, Dockerfile, Swift Package Manager | not planned | build systems have no functions to port; `scan` already runs apps through Maven, Gradle, `dotnet` and plain compiler commands |
+| CMake, Dockerfile | not planned | build systems have no functions to port |
 
 Want one of the "considering" languages sooner? Open an issue with an app you'd run it on: a real workload is what moves a language up.
+
+## Swift and CUDA
+
+**Swift.** Use Swift 6 or newer. From a Swift package root, pass the executable product name after the build options. For Xcode, pass a scheme that builds exactly one macOS .app and select any required project or workspace. Put app arguments after a second `--` in either command. Build the Swift app and Rust library for the same architecture and use development signing settings that permit loading the library. The port runs in the app process, and `disable` restores the source.
+
+Swift profiles synchronous functions and ports deterministic free functions and static methods taking and returning numbers, strings, booleans or arrays of these types. Use `scan --duration` for an interactive macOS app and close the app normally when recording. A repeatable executable work loop gives `bench` comparable samples.
+
+**CUDA.** Use the CUDA Toolkit, a supported host compiler, and a compatible NVIDIA driver. On Windows, run from a Visual Studio Developer PowerShell or Command Prompt. Pass the nvcc command that compiles and links the app and choose the architecture for your GPU. Device functions, kernel launches, runtime calls and unresolved external calls stay in the CUDA application. CUDA arrays resident on the device and kernel code remain outside the host port interface.
+
+The host profile includes elapsed time waiting for the GPU. With [Nsight Systems](https://docs.nvidia.com/nsight-systems/UserGuide/index.html) on PATH, run `fast-anything cuda-trace --original` and `fast-anything cuda-trace` after enabling a port. These commands save the raw capture and CUDA API, kernel and copy summaries in `.fast/cuda/`. Use [Nsight Compute](https://docs.nvidia.com/nsight-compute/NsightCompute/index.html) for kernel counters. Use CUDA events to time GPU work and keep synchronization and output checks in the app for the end-to-end benchmark. The CUDA example can print a kernel event time when `FAST_ANYTHING_CUDA_EVENTS=1` is set.
+
+### Rust device functions
+
+The experimental `cuda-device` command links explicitly exported Rust C ABI functions into a CUDA wrapper. Match argument and result types at the boundary. The wrapper controls the kernel entry point, launch geometry and GPU memory access. The Rust source uses `no_std`. Set the GPU architecture to the hardware that will load the module.
+
+From `examples/cuda-host`, use the following build and GPU comparison:
+
+```sh
+rustup target add nvptx64-nvidia-cuda
+fast-anything cuda-device --rust device.rs --wrapper device-wrapper.cu --arch sm_86
+nvcc -arch=sm_86 -O2 device-compare.cu -lcuda -o device-compare
+```
+
+Run `device-compare` with the printed `kernel.cubin` path. It launches both implementations on the GPU and compares their synchronized results. To build for a different GPU, use its architecture in both commands. The regular `scan` and `port` workflow targets host functions. Device code uses the explicit wrapper and an application test.
 
 ## Adding a language
 

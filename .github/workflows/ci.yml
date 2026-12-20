@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
 
 jobs:
@@ -53,9 +53,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Compile the profiler runtime as C and C++ on Windows
+        if: runner.os == 'Windows'
+        run: |
+          runtime=$(mktemp -d)
+          cp src/cfamily/prof.c "$runtime/fa_prof.c"
+          cp src/cfamily/prof.h "$runtime/fa_prof.h"
+          cp src/cfamily/clock.h "$runtime/fa_clock.h"
+          clang -fsyntax-only "$runtime/fa_prof.c"
+          clang++ -fsyntax-only -x c++ "$runtime/fa_prof.c"
       - run: cargo test
       - run: node --test npm/fast-anything/bin/fast-anything.test.js
       - run: cargo build --release
+      - name: end to end, SwiftPM and Xcode
+        if: runner.os == 'macOS' && matrix.python == '3.15'
+        working-directory: examples/swift-host
+        run: |
+          fa=../../target/release/fast-anything
+          $fa scan -- swift run -c release SwiftHost
+          $fa port
+          cp reference/port.rs .fast/ports/*/src/port.rs
+          $fa verify
+          $fa enable
+          $fa bench --runs 3
+          $fa disable
+          git diff --exit-code Sources
+          $fa scan -- xcodebuild -project SwiftHost.xcodeproj -scheme SwiftHost -derivedDataPath .fast/xcode
+          $fa port
+          cp reference/port.rs .fast/ports/*/src/port.rs
+          $fa verify
+          $fa enable
+          $fa bench --runs 3
+          $fa disable
+          git diff --exit-code Sources
       - name: end to end on the demo (reference port instead of an agent)
         working-directory: examples/fuzzy-dedupe
         run: |
@@ -66,7 +96,8 @@ jobs:
           $fa verify
           $fa enable
           python app.py
-          $fa bench --runs 2
+          $fa check --runs 3 --json > check-result.json
+          node -e "const r=require('./check-result.json'); if (!r.ok || r.bench.wall_samples.length !== 3) process.exit(1)"
           $fa report
           $fa disable
           git diff --exit-code fuzzy.py
@@ -80,7 +111,8 @@ jobs:
           $fa verify
           $fa enable
           node app.ts
-          $fa bench --runs 2
+          $fa check --runs 3 --json > check-result.json
+          node -e "const r=require('./check-result.json'); if (!r.ok || r.bench.wall_samples.length !== 3) process.exit(1)"
           $fa disable
           git diff --exit-code fuzzy.ts
       - name: end to end, Ruby

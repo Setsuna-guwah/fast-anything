@@ -4,7 +4,7 @@
 use crate::backend::{self, Profile, Recording};
 use crate::hotspot::Hotspot;
 use crate::state::{Ctx, Port, Verify};
-use crate::util::{combined, forward_slashes, output, relative, tail};
+use crate::util::{combined, forward_slashes, output, relative, rust_ident, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
@@ -51,7 +51,8 @@ pub fn unwrap_env_runner(command: &[String], query: impl Fn(&[&str]) -> Result<S
         _ => {}
     }
     let mut ask = command[..2].iter().map(String::as_str).collect::<Vec<_>>();
-    ask.extend(["python", "-c", "import sys; print(sys.executable)"]);
+    // -X utf8: a piped stdout is in the ANSI code page on Windows, and the path is read back as UTF-8
+    ask.extend(["python", "-X", "utf8", "-c", "import sys; print(sys.executable)"]);
     let exe = query(&ask)?.trim().to_string();
     ensure!(!exe.is_empty(), "{shown} didn't say which python it uses");
     Ok(Some(std::iter::once(exe).chain(rest.iter().cloned()).collect()))
@@ -115,7 +116,8 @@ pub fn resolve(program: &str, args: &[String], root: &Path) -> Result<String> {
         cmd.arg(sel);
     }
     let out = output(
-        cmd.args(["-c", "import sys; print(sys.executable); print(*sys.version_info[:2])"]).current_dir(root),
+        utf8_output(cmd.args(["-c", "import sys; print(sys.executable); print(*sys.version_info[:2])"]))
+            .current_dir(root),
         "python",
     )?;
     ensure!(out.status.success(), "{program} failed:\n{}", tail(&combined(&out), 5));
@@ -148,18 +150,17 @@ pub fn bench_command(ctx: &Ctx, python: &str) -> Result<(String, Vec<String>)> {
     Ok((python.to_string(), args.to_vec()))
 }
 
+/// Make Python write UTF-8 to a pipe: on Windows (before Python 3.15) that is the ANSI code page, which
+/// mangles a path like `C:\Users\Dánièle\venv` once it's read back as UTF-8.
+fn utf8_output(cmd: &mut Command) -> &mut Command {
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1")
+}
+
 fn helper_command(ctx: &Ctx, python: &str, runner: &Path, mode: &str, job_path: &Path, app_args: &[String]) -> Command {
     let app_args = strip_launcher_selector(ctx, app_args);
     let mut cmd = Command::new(python);
-    cmd.arg(runner)
-        .arg(mode)
-        .arg(job_path)
-        .arg("--")
-        .args(app_args)
-        .current_dir(&ctx.root)
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1")
-        .stdin(Stdio::null());
+    cmd.arg(runner).arg(mode).arg(job_path).arg("--").args(app_args).current_dir(&ctx.root).stdin(Stdio::null());
+    utf8_output(&mut cmd);
     cmd
 }
 
@@ -210,7 +211,16 @@ fn watch_workers(ctx: &Ctx, cmd: &mut Command, runner: &Path, job: &Path, mode: 
     if let Some(existing) = std::env::var_os("PYTHONPATH") {
         paths.extend(std::env::split_paths(&existing));
     }
-    cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
+    // A project path with the separator in it (legal on Linux: `/work/x:a`) can't go on PYTHONPATH,
+    // so the main process is still profiled or recorded, and its worker processes aren't (#212).
+    let joined = match crate::util::join_search_path(paths) {
+        Ok(joined) => joined,
+        Err(e) => {
+            crate::ui::warn(format!("not hooking multiprocessing workers, only the main process is covered: {e}"));
+            return Ok(());
+        }
+    };
+    cmd.env("PYTHONPATH", joined)
         .env("FAST_ANYTHING_CHILDREN", &children)
         .env("FAST_ANYTHING_RUNNER", runner)
         .env("FAST_ANYTHING_JOB", job)
@@ -219,9 +229,16 @@ fn watch_workers(ctx: &Ctx, cmd: &mut Command, runner: &Path, job: &Path, mode: 
 }
 
 /// `duration`: stop the app after that many seconds (as Ctrl+C would), for servers and GUIs.
-pub fn profile(ctx: &Ctx, python: &str, app_args: &[String], duration: Option<f64>) -> Result<Profile> {
+/// `keep_failed`: rank the profile even when the app exits non-zero or raises (the runner adds a note).
+pub fn profile(
+    ctx: &Ctx,
+    python: &str,
+    app_args: &[String],
+    duration: Option<f64>,
+    keep_failed: bool,
+) -> Result<Profile> {
     let out = ctx.fast.join("profile.json");
-    let job = json!({ "root": ctx.root, "out": out, "max": 40, "duration": duration });
+    let job = json!({ "root": ctx.root, "out": out, "max": 40, "duration": duration, "keep_failed": keep_failed });
     let limit = duration.map(|d| Duration::from_secs_f64(d + 15.0));
     let run = helper_for(ctx, python, "profile", job, app_args, limit)?;
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&out)?).context("reading the profile")?;
@@ -312,7 +329,8 @@ fn rust_type_at(
         "bytes" if owned => "Vec<u8>".into(),
         "bytes" => "&[u8]".into(),
         "bytearray" if owned => "Vec<u8>".into(),
-        "bytearray" => "&[u8]".into(),
+        // PyO3's &[u8] only takes bytes; a Cow borrows those and copies a bytearray
+        "bytearray" => "std::borrow::Cow<'_, [u8]>".into(),
         "None" if owned => "()".into(),
         _ => {
             if let Some(t) = known(a) {
@@ -347,14 +365,24 @@ fn rust_type_at(
                 if kv.len() != 2 {
                     return None;
                 }
-                format!(
-                    "std::collections::HashMap<{}, {}>",
-                    rust_type_in(&kv[0], true, known)?,
-                    rust_type_at(&kv[1], true, returned, known)?
-                )
+                let key = rust_type_in(&kv[0], true, known)?;
+                let value = rust_type_at(&kv[1], true, returned, known)?;
+                if key.contains("f64") {
+                    return None; // f64 is neither Eq nor Hash: no HashMap key
+                }
+                if returned {
+                    // a HashMap would come back in a random order; a dict keeps the order it was built in
+                    "Py<pyo3::types::PyDict>".into()
+                } else {
+                    format!("std::collections::HashMap<{key}, {value}>")
+                }
             } else {
                 let x = inner(&["set", "Set", "frozenset"])?;
-                format!("std::collections::HashSet<{}>", rust_type_in(x, true, known)?)
+                let elem = rust_type_in(x, true, known)?;
+                if elem.contains("f64") {
+                    return None; // f64 is neither Eq nor Hash: no HashSet element
+                }
+                format!("std::collections::HashSet<{elem}>")
             }
         }
     })
@@ -472,15 +500,8 @@ fn split_top(s: &str) -> Vec<String> {
     out
 }
 
-const RUST_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern",
-    "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut",
-    "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe",
-    "unsized", "use", "virtual", "where", "while", "yield",
-];
-
 fn ident(name: &str) -> String {
-    if RUST_KEYWORDS.contains(&name) { format!("r#{name}") } else { name.to_string() }
+    rust_ident(name)
 }
 
 /// Unescape a single Python string literal (as emitted by `ast.unparse`, e.g. `'\\n'`, `"don't"`).
@@ -669,6 +690,13 @@ fn record_structs(hs: &Hotspot) -> Vec<(String, String)> {
 }
 
 fn param_rust_type(p: &crate::hotspot::Param, known: &dyn Fn(&str) -> Option<String>) -> String {
+    // `*args` arrives as one tuple and `**kwargs` as an optional dict (None when no keyword was passed).
+    if p.splat {
+        return "&Bound<'_, PyTuple>".into();
+    }
+    if p.kwsplat {
+        return "Option<&Bound<'_, PyDict>>".into();
+    }
     p.annotation.as_deref().and_then(|a| rust_type_in(a, false, known)).unwrap_or_else(|| "&Bound<'_, PyAny>".into())
 }
 
@@ -689,33 +717,52 @@ pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
             format!("{}: {ty}", ident(&p.name))
         })
         .collect();
-    let signature = if hs.params.iter().any(|p| p.default.is_some() || p.kwonly) {
+    let signature = if hs.params.iter().any(|p| p.default.is_some() || p.kwonly || p.splat || p.kwsplat) {
         let mut parts = vec![];
         for (i, (p, base_ty)) in hs.params.iter().zip(&param_tys).enumerate() {
-            if p.kwonly && (i == 0 || !hs.params[i - 1].kwonly) {
+            // A bare `*` starts the keyword-only parameters, unless `*args` already did.
+            if p.kwonly && (i == 0 || !(hs.params[i - 1].kwonly || hs.params[i - 1].splat)) {
                 parts.push("*".to_string());
             }
-            parts.push(match signature_default(p, base_ty) {
-                Some(d) => format!("{} = {d}", ident(&p.name)),
-                None => ident(&p.name),
+            parts.push(if p.splat {
+                format!("*{}", ident(&p.name))
+            } else if p.kwsplat {
+                format!("**{}", ident(&p.name))
+            } else {
+                match signature_default(p, base_ty) {
+                    Some(d) => format!("{} = {d}", ident(&p.name)),
+                    None => ident(&p.name),
+                }
             });
         }
         format!("#[pyo3(signature = ({}))]\n", parts.join(", "))
     } else {
         String::new()
     };
-    let ret =
-        hs.returns.as_deref().and_then(|a| rust_type_at(a, true, true, &known)).unwrap_or_else(|| "Py<PyAny>".into());
-    if ret.contains("PyTuple") {
+    // Generated record structs derive only FromPyObject (for parameters); a returned
+    // dataclass/NamedTuple must construct the original Python class as Py<PyAny>.
+    let ret = hs
+        .returns
+        .as_deref()
+        .and_then(|a| rust_type_at(a, true, true, &|_| None))
+        .unwrap_or_else(|| "Py<PyAny>".into());
+    if ret.contains("PyTuple") || ret.contains("PyDict") {
         params.insert(0, "py: Python<'_>".into());
     }
+    let func = ident(&hs.name);
+    let pyfunction = if func.strip_prefix("r#").unwrap_or(&func) == hs.name {
+        "#[pyfunction]".to_string()
+    } else {
+        format!("#[pyfunction(name = {:?})]", hs.name)
+    };
     format!(
         "//! Rust port of {id} ({file}:{line}), generated by fast-anything.\n\
          //! Replace the todo!() with a faithful, fast port. TASK.md has the original and real calls.\n\
          //! Check it with:  fast-anything verify {id}\n\n\
-         use pyo3::prelude::*;\n\n\
+         use pyo3::prelude::*;\n\
+         {types}\n\
          {structs}\
-         #[pyfunction]\n\
+         {pyfunction}\n\
          {signature}\
          #[allow(unused_variables)]\n\
          fn {func}({params}) -> PyResult<{ret}> {{\n    todo!(\"port {id}\")\n}}\n\n\
@@ -724,9 +771,14 @@ pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
         id = port.id,
         file = hs.file,
         line = hs.line,
-        func = ident(&hs.name),
         params = params.join(", "),
         ext = port.ext,
+        types = match (hs.params.iter().any(|p| p.splat), hs.params.iter().any(|p| p.kwsplat),) {
+            (true, true) => "use pyo3::types::{PyDict, PyTuple};\n",
+            (true, false) => "use pyo3::types::PyTuple;\n",
+            (false, true) => "use pyo3::types::PyDict;\n",
+            (false, false) => "",
+        },
         structs = structs.iter().map(|(_, def)| def.as_str()).collect::<String>(),
     )
 }
@@ -778,6 +830,9 @@ fn py_value(v: &Value) -> String {
             }
             Some((tag, Value::String(s))) if tag == "$bytes" => {
                 format!("__import__('base64').b64decode({s:?})")
+            }
+            Some((tag, Value::String(s))) if tag == "$bytearray" => {
+                format!("bytearray(__import__('base64').b64decode({s:?}))")
             }
             Some((tag, Value::String(s))) if tag == "$float" => format!("float({s:?})"),
             Some((tag, Value::Array(p))) if tag == "$ndarray" && p.len() == 3 => array_value(
@@ -858,7 +913,19 @@ pub fn task_md(hs: &Hotspot, helpers: &[Hotspot], port: &Port, crate_dir: &Path,
         notes.push_str("- Note: NDArray parameters arrive as `numpy::PyReadonlyArrayDyn` (`.as_array()` gives an ndarray view, `.as_slice()` a slice when contiguous); return arrays as `Py<numpy::PyArrayDyn<T>>`, e.g. `numpy::ndarray::Array::from(vec).into_dyn().into_pyarray(py).unbind()` with `use numpy::IntoPyArray`. verify compares shape, dtype and values.\n");
     }
     let known = |a: &str| structs.iter().any(|name| name == a).then(|| struct_name(a));
-    for p in &hs.params {
+    for p in hs.params.iter().filter(|p| p.splat || p.kwsplat) {
+        notes.push_str(&format!(
+            "- Note: `{}{}` arrives as {}.\n",
+            if p.splat { "*" } else { "**" },
+            p.name,
+            if p.splat {
+                "a `PyTuple` of the extra positional arguments"
+            } else {
+                "an `Option<&Bound<PyDict>>`: None when no keyword argument was passed"
+            },
+        ));
+    }
+    for p in hs.params.iter().filter(|p| !p.splat && !p.kwsplat) {
         let ty = param_rust_type(p, &known);
         if let Some(d) = p.default.as_deref().filter(|d| rust_default(d, &ty).is_none()) {
             notes.push_str(&format!(
@@ -881,6 +948,8 @@ fast-anything recorded {recorded} real calls (out of {seen} while the app ran). 
 - Python ints don't overflow. `i64` is fine unless the recorded values are bigger.\n\
 - Floats must match within 1e-9 of their size (or of the largest value in the same list), and zeros keep their sign: -0.0 is not 0.0. Keep the same order of float operations.\n\
 - `.sum()` of an empty float iterator is -0.0 in Rust: start float sums with `fold(0.0, |a, x| a + x)`.\n\
+- `str.split()` splits on everything `str.isspace()` accepts, which is four characters more than Rust's `split_whitespace`: `\\x1c`-`\\x1f` are whitespace in Python and not in Rust. Where the original splits, split on `c.is_whitespace() || ('\\x1c'..='\\x1f').contains(&c)`.\n\
+- `round(x, n)` rounds the exact binary value with ties to even (`0.3125` rounds to `0.312`, not `0.313`), while `(x * 1000.0).round()` breaks ties away from zero: use `round_ties_even()` on the scaled value, or format with `:.n` and parse it back.\n\
 - Where Python raises, raise too (`PyValueError::new_err(...)`, `PyKeyError`, ...).\n\
 - Make it fast: no needless allocation or cloning, borrow inputs, `with_capacity`, fast paths for common cases.\n\
 - std only, unless a crate clearly pays off. Keep the function and module names as they are.\n\
@@ -1196,8 +1265,8 @@ mod tests {
         fs::write(dir.join("slow.py"), app).unwrap();
         let ctx = Ctx::open(&dir).unwrap();
         let started = std::time::Instant::now();
-        let looping = profile(&ctx, python, &["app.py".into()], Some(1.0));
-        let blocked = profile(&ctx, python, &["slow.py".into()], Some(1.0));
+        let looping = profile(&ctx, python, &["app.py".into()], Some(1.0), false);
+        let blocked = profile(&ctx, python, &["slow.py".into()], Some(1.0), false);
         let took = started.elapsed().as_secs_f64();
         let _ = fs::remove_dir_all(&dir);
         for p in [looping.unwrap(), blocked.unwrap()] {
@@ -1277,6 +1346,44 @@ mod tests {
                      assert [(p['name'], p['default']) for p in info['params']] == [('a', None), ('b', \"'x'\")], info['params']\n\
                      info = describe(f, 9, 'capped', None, d)\n\
                      assert info['blockers'] == ['classmethod that uses cls (one that doesn\\'t can move)'], info\n";
+        let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn star_args_and_kwargs_are_parameters() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fa-varargs-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("runner.py"), RUNNER).unwrap();
+        fs::write(
+            dir.join("v.py"),
+            "def both(a: int, *args: int, scale: int = 2, **kw: int) -> int:\n    return a\n\n\
+             def only_kw(a: int, **kw) -> int:\n    return a\n\n\
+             def bare(a: int, *, b: int = 1) -> int:\n    return a\n\n\
+             class C:\n    @classmethod\n    def make(cls, *args: int) -> int:\n        return len(args)\n",
+        )
+        .unwrap();
+        let check = "import runpy, sys, os\n\
+                     d = sys.argv[1]\n\
+                     describe = runpy.run_path(os.path.join(d, 'runner.py'))['describe']\n\
+                     f = os.path.join(d, 'v.py')\n\
+                     def shape(line, name):\n    \
+                         info = describe(f, line, name, None, d)\n    \
+                         assert info['blockers'] == [], info\n    \
+                         assert not any('missing type hints' in w for w in info['warnings']), info['warnings']\n    \
+                         return [(p['name'], bool(p.get('splat')), bool(p.get('kwsplat')), bool(p.get('kwonly'))) for p in info['params']]\n\
+                     assert shape(1, 'both') == [('a', False, False, False), ('args', True, False, False), ('scale', False, False, True), ('kw', False, True, False)]\n\
+                     assert shape(4, 'only_kw') == [('a', False, False, False), ('kw', False, True, False)]\n\
+                     assert shape(7, 'bare') == [('a', False, False, False), ('b', False, False, True)]\n\
+                     assert shape(11, 'make') == [('args', True, False, False)]\n";
         let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1531,6 +1638,50 @@ sys.exit(1 if fails else 0)
     }
 
     #[test]
+    fn keep_failed_ranks_a_run_that_exits_non_zero() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-py-keep-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("work.py"), "def crunch(n: int) -> int:\n    return sum(i * i for i in range(n))\n")
+            .unwrap();
+        fs::write(
+            dir.join("app.py"),
+            "import sys\nfrom work import crunch\n\n\
+             if __name__ == '__main__':\n\
+             \x20   print(sum(crunch(2000) for _ in range(300)))\n\
+             \x20   sys.exit(3)\n",
+        )
+        .unwrap();
+        let cmd: Vec<String> = vec![python.into(), "app.py".into()];
+        let default = crate::pipeline::scan(&dir, cmd.clone(), None);
+        let kept = crate::pipeline::scan_with(&dir, cmd, None, false, true);
+        // a raised exception is kept too, and its traceback stays in the app's output
+        fs::write(dir.join("boom.py"), "from work import crunch\ncrunch(2000)\nraise ValueError('boom')\n").unwrap();
+        let raised = crate::pipeline::scan_with(&dir, vec![python.into(), "boom.py".into()], None, false, true);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(default.is_err(), "without --keep-failed a failing run still aborts the scan");
+        let kept = kept.unwrap();
+        assert!(kept.hotspots.iter().any(|h| h.name == "crunch"), "{:?}", kept.hotspots);
+        assert!(
+            kept.notes.iter().any(|n| n.contains("exited with status 3") && n.contains("--keep-failed")),
+            "{:?}",
+            kept.notes
+        );
+        let raised = raised.unwrap();
+        assert!(raised.notes.iter().any(|n| n.contains("raised ValueError")), "{:?}", raised.notes);
+        assert!(raised.app_output.is_some());
+    }
+
+    #[test]
     fn shadowed_stdlib_param_is_portable_in_scan() {
         let Some(python) = ["python3", "python"]
             .into_iter()
@@ -1579,7 +1730,7 @@ sys.exit(1 if fails else 0)
         assert_eq!(rust_type("str", true).as_deref(), Some("String"));
         assert_eq!(rust_type("bytes", false).as_deref(), Some("&[u8]"));
         assert_eq!(rust_type("bytes", true).as_deref(), Some("Vec<u8>"));
-        assert_eq!(rust_type("bytearray", false).as_deref(), Some("&[u8]"));
+        assert_eq!(rust_type("bytearray", false).as_deref(), Some("std::borrow::Cow<'_, [u8]>"));
         assert_eq!(rust_type("bytearray", true).as_deref(), Some("Vec<u8>"));
         assert_eq!(rust_type("list[int]", false).as_deref(), Some("Vec<i64>"));
         assert_eq!(rust_type("List[str]", false).as_deref(), Some("Vec<String>"));
@@ -1595,6 +1746,58 @@ sys.exit(1 if fails else 0)
         assert_eq!(rust_type("MyClass", false), None);
         assert_eq!(rust_type("tuple[int, ...]", true).as_deref(), Some("Vec<i64>"));
         assert_eq!(rust_type("tuple[str, ...]", true).as_deref(), Some("Vec<String>"));
+        // f64 is neither Eq nor Hash: no HashSet or HashMap of it would compile
+        assert_eq!(rust_type("set[int]", false).as_deref(), Some("std::collections::HashSet<i64>"));
+        for no_hash in ["set[float]", "frozenset[float]", "dict[float, int]", "dict[tuple[int, float], str]"] {
+            assert_eq!(rust_type(no_hash, false), None, "{no_hash}");
+        }
+        assert_eq!(
+            rust_type("dict[str, float]", false).as_deref(),
+            Some("std::collections::HashMap<String, f64>"),
+            "only the key has to be hashable"
+        );
+    }
+
+    #[test]
+    fn dicts_come_back_in_order_and_bytearrays_are_accepted() {
+        use crate::hotspot::Param;
+        let param = |name: &str, annotation: &str| Param {
+            name: name.into(),
+            annotation: Some(annotation.into()),
+            ..Param::default()
+        };
+        // a returned dict is built by the port, so it keeps the order it was built in
+        for (returns, want) in [
+            ("dict[str, int]", "(py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>>"),
+            ("typing.Dict[str, list[float]]", "-> PyResult<Py<pyo3::types::PyDict>>"),
+            ("Mapping[str, int]", "-> PyResult<Py<pyo3::types::PyDict>>"),
+            ("dict[str, int] | None", "-> PyResult<Option<Py<pyo3::types::PyDict>>>"),
+            ("list[dict[str, int]]", "-> PyResult<Vec<Py<pyo3::types::PyDict>>>"),
+            ("tuple[int, dict[str, int]]", "-> PyResult<(i64, Py<pyo3::types::PyDict>)>"),
+            ("dict[float, int]", "-> PyResult<Py<PyAny>>"),
+        ] {
+            let lib = lib_rs(&Hotspot { returns: Some(returns.into()), ..Hotspot::default() }, &port());
+            assert!(lib.contains(want), "{returns}:\n{lib}");
+            assert!(!lib.contains("HashMap"), "{returns}:\n{lib}");
+        }
+        // a parameter is only read, so a HashMap does
+        let hs = Hotspot {
+            name: "f".into(),
+            params: vec![param("d", "dict[str, int]"), param("raw", "bytearray"), param("frozen", "bytes")],
+            returns: Some("int".into()),
+            ..Hotspot::default()
+        };
+        let lib = lib_rs(&hs, &port());
+        assert!(
+            lib.contains(
+                "fn f(d: std::collections::HashMap<String, i64>, raw: std::borrow::Cow<'_, [u8]>, frozen: &[u8]) -> PyResult<i64>"
+            ),
+            "{lib}"
+        );
+        let hs = Hotspot { params: vec![param("seen", "set[float]")], ..Hotspot::default() };
+        assert!(lib_rs(&hs, &port()).contains("(seen: &Bound<'_, PyAny>)"), "an f64 set has no Rust type");
+        let v: Value = serde_json::from_str(r#"{"$bytearray": "aGVsbG8="}"#).unwrap();
+        assert_eq!(py_value(&v), r#"bytearray(__import__('base64').b64decode("aGVsbG8="))"#);
     }
 
     #[test]
@@ -1620,6 +1823,7 @@ sys.exit(1 if fails else 0)
             default: default.map(Into::into),
             kwonly,
             splat: false,
+            kwsplat: false,
         };
         let mut hs = Hotspot {
             name: "join_words".into(),
@@ -1641,6 +1845,77 @@ sys.exit(1 if fails else 0)
     }
 
     #[test]
+    fn star_args_and_kwargs_reach_the_stub_signature() {
+        use crate::hotspot::Param;
+        let p = |name: &str, annotation: Option<&str>| Param {
+            name: name.into(),
+            annotation: annotation.map(Into::into),
+            ..Param::default()
+        };
+        let mut hs = Hotspot {
+            name: "total".into(),
+            params: vec![
+                p("a", Some("int")),
+                Param { splat: true, ..p("args", None) },
+                Param { kwonly: true, default: Some("2".into()), ..p("scale", Some("int")) },
+                Param { kwsplat: true, ..p("kw", None) },
+            ],
+            ..Hotspot::default()
+        };
+        let lib = lib_rs(&hs, &port());
+        assert!(lib.contains("use pyo3::types::{PyDict, PyTuple};"), "{lib}");
+        assert!(lib.contains("#[pyo3(signature = (a, *args, scale = 2, **kw))]"), "{lib}");
+        assert!(
+            lib.contains("fn total(a: i64, args: &Bound<'_, PyTuple>, scale: i64, kw: Option<&Bound<'_, PyDict>>)"),
+            "{lib}"
+        );
+
+        // only **kwargs: no bare `*`, only the dict import
+        hs.params = vec![p("a", Some("int")), Param { kwsplat: true, ..p("kw", None) }];
+        let lib = lib_rs(&hs, &port());
+        assert!(lib.contains("use pyo3::types::PyDict;") && !lib.contains("PyTuple"), "{lib}");
+        assert!(lib.contains("#[pyo3(signature = (a, **kw))]"), "{lib}");
+
+        // a plain signature is unchanged: no extra imports, no signature attribute
+        hs.params = vec![p("a", Some("int"))];
+        let lib = lib_rs(&hs, &port());
+        assert!(!lib.contains("pyo3::types") && !lib.contains("#[pyo3("), "{lib}");
+        assert!(lib.contains("use pyo3::prelude::*;\n\n#[pyfunction]"), "{lib}");
+    }
+
+    #[test]
+    fn a_project_path_with_the_separator_skips_worker_hooks_instead_of_failing() {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let has_path = |cmd: &Command| cmd.get_envs().any(|(k, v)| k == "PYTHONPATH" && v.is_some());
+        for (name, hooked) in [("plain", true), (&format!("with{sep}sep"), false)] {
+            let dir = std::env::temp_dir().join(format!("fa-py-workers-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let ctx = Ctx::open(&dir).unwrap();
+            let mut cmd = Command::new("python3");
+            watch_workers(&ctx, &mut cmd, Path::new("runner.py"), Path::new("job.json"), "scan").unwrap();
+            assert_eq!(has_path(&cmd), hooked, "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn task_md_warns_about_python_whitespace_and_rounding() {
+        let dir = std::env::temp_dir().join(format!("fa-py-task-traps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hs = Hotspot { name: "split_words".into(), file: "work.py".into(), line: 1, ..Hotspot::default() };
+        let md = task_md(&hs, &[], &port(), &dir, 0);
+        let _ = fs::remove_dir_all(&dir);
+        // 0.3125 * 1000.0 is exact, so a port that rounds the scaled value lands on 0.313: the
+        // brief has to name the trap, not only the 1e-9 tolerance above it.
+        assert!(md.contains("str.isspace()"), "{md}");
+        assert!(md.contains("\\x1c"), "the whitespace rule names the code points Python splits on: {md}");
+        assert!(md.contains("round_ties_even"), "the rounding rule must name what to use instead: {md}");
+        assert!(md.contains("0.312"), "{md}");
+    }
+
+    #[test]
     fn scaffold_defaults_match_rust_types_and_unescape_strings() {
         use crate::hotspot::Param;
         let p = |name: &str, annotation: Option<&str>, default: Option<&str>| Param {
@@ -1649,6 +1924,7 @@ sys.exit(1 if fails else 0)
             default: default.map(Into::into),
             kwonly: false,
             splat: false,
+            kwsplat: false,
         };
         let hs = Hotspot {
             name: "scale".into(),
@@ -1773,6 +2049,8 @@ sys.exit(1 if fails else 0)
                      assert same([1.0, 2.0, 5.551115123125783e-17], [1.0, 2.0, 0.0])\n\
                      assert same((1, 5.551115123125783e-17), (1, 0.0)) and not same([[1.0], 5.551115123125783e-17], [[1.0], 0.0])\n\
                      assert not same({'a': 1.0, 'b': 5.551115123125783e-17}, {'a': 1.0, 'b': 0.0})\n\
+                     assert same({'a': 1, 'b': 2}, {'a': 1, 'b': 2}) and not same({'a': 1, 'b': 2}, {'b': 2, 'a': 1})\n\
+                     assert not same([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}]) and not same({'a': 1}, {'a': 1, 'b': 2})\n\
                      assert same(1.0, 1.0 + 5e-10) and not same(1.0, 1.0 + 2e-9)\n\
                      assert not same(math.inf, -math.inf) and not same([1e308, math.inf], [1e308, 1e308])\n\
                      assert same([10 ** 400, 1.0], [10 ** 400, 1.0]) and not same([10 ** 400, 1.0], [10 ** 400 + 1, 1.0])\n";
@@ -1811,7 +2089,8 @@ sys.exit(1 if fails else 0)
     fn env_runners_resolve_to_their_python() {
         let cmd = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         let query = |argv: &[&str]| -> Result<String> {
-            assert_eq!(&argv[1..], ["run", "python", "-c", "import sys; print(sys.executable)"]);
+            // -X utf8: the path comes back through a pipe, which is in the ANSI code page on Windows
+            assert_eq!(&argv[1..], ["run", "python", "-X", "utf8", "-c", "import sys; print(sys.executable)"]);
             Ok(format!("/proj/.venv-{}/bin/python\n", argv[0]))
         };
         let got = |s: &str| unwrap_env_runner(&cmd(s), query);
@@ -1854,6 +2133,62 @@ sys.exit(1 if fails else 0)
 
         let v: Value = serde_json::from_str(r#"{"$obj": ["geo", "Point", [["x", 1.5], ["type", "a"]]]}"#).unwrap();
         assert_eq!(py_value(&v), r#"Point(x=1.5, type="a")"#);
+
+        // Non-rawable Rust keywords (crate, self, super, Self) must not emit invalid r#crate / r#self.
+        let mut kw_hs = Hotspot {
+            name: "crate".into(),
+            params: vec![
+                Param { name: "super".into(), annotation: Some("str".into()), ..Param::default() },
+                Param { name: "rec".into(), annotation: Some("Rec".into()), ..Param::default() },
+            ],
+            returns: Some("int".into()),
+            ..Hotspot::default()
+        };
+        kw_hs.records.insert("Rec".into(), vec![field("crate", "int"), field("self", "str")]);
+        let kw_lib = lib_rs(&kw_hs, &port());
+        assert!(kw_lib.contains("#[pyfunction(name = \"crate\")]"), "{kw_lib}");
+        assert!(kw_lib.contains("fn crate_(super_: &str, rec: Rec) -> PyResult<i64>"), "{kw_lib}");
+        assert!(kw_lib.contains("#[pyo3(attribute(\"crate\"))]\n    crate_: i64,"), "{kw_lib}");
+        assert!(kw_lib.contains("#[pyo3(attribute(\"self\"))]\n    self_: String,"), "{kw_lib}");
+        assert!(!kw_lib.contains("r#crate") && !kw_lib.contains("r#self") && !kw_lib.contains("r#super"), "{kw_lib}");
+    }
+
+    #[test]
+    fn returned_parameter_dataclass_falls_back_to_pyany() {
+        use crate::hotspot::Param;
+        let field = |name: &str, annotation: &str| Param {
+            name: name.into(),
+            annotation: Some(annotation.into()),
+            ..Param::default()
+        };
+        let make_hs = |name: &str, param_ty: &str, ret_ty: &str| {
+            let mut hs = Hotspot {
+                name: name.into(),
+                params: vec![Param { name: "p".into(), annotation: Some(param_ty.into()), ..Param::default() }],
+                returns: Some(ret_ty.into()),
+                ..Hotspot::default()
+            };
+            hs.records.insert("Point".into(), vec![field("x", "float"), field("y", "float")]);
+            hs
+        };
+
+        for (name, param_ty, ret_ty, want_param) in [
+            ("shift", "Point", "Point", "p: Point"),
+            ("shift_all", "list[Point]", "list[Point]", "p: Vec<Point>"),
+            ("maybe_shift", "Point", "Point | None", "p: Point"),
+            ("with_idx", "Point", "tuple[Point, int]", "p: Point"),
+            ("by_key", "Point", "dict[str, Point]", "p: Point"),
+        ] {
+            let lib = lib_rs(&make_hs(name, param_ty, ret_ty), &port());
+            assert!(
+                lib.contains(&format!("fn {name}({want_param}) -> PyResult<Py<PyAny>>")),
+                "{name} ({ret_ty}) must return Py<PyAny>, not a FromPyObject-only struct:\n{lib}"
+            );
+        }
+
+        // Control: primitive return type still maps to a concrete Rust type when parameter is a dataclass.
+        let lib = lib_rs(&make_hs("norm", "Point", "float"), &port());
+        assert!(lib.contains("fn norm(p: Point) -> PyResult<f64>"), "{lib}");
     }
 
     #[test]
@@ -1939,13 +2274,14 @@ sys.exit(1 if fails else 0)
         };
         let runner = std::env::temp_dir().join(format!("fa-runner-numpy-{}.py", std::process::id()));
         fs::write(&runner, RUNNER).unwrap();
-        let check = "import runpy, sys, json, math\n\
+        let check = "import runpy, sys, json, math, os\n\
                      import numpy as np\n\
                      ns = runpy.run_path(sys.argv[1])\n\
                      enc, dec, same, edges, bigger, variants = (ns[k] for k in ('enc', 'dec', 'same', 'edges', 'bigger', 'variants'))\n\
                      Unsupported = ns['Unsupported']\n\
                      a = np.array([[1.5, -2.0, 3.0], [0.0, 4.0, 5.0]])\n\
-                     for v in (a, np.arange(5, dtype=np.int16), np.array([True, False]), np.float64(2.5), np.int32(7), [a[0], a[1]]):\n\
+                     arrays = (a, a[:, ::-1], np.array(7), np.arange(5, dtype=np.int16), np.array([True, False]))\n\
+                     for v in (*arrays, np.float64(2.5), np.int32(7), [a[0], a[1]]):\n\
                      \x20   back = dec(json.loads(json.dumps(enc(v))))\n\
                      \x20   assert same(v, back), (v, back)\n\
                      assert type(dec(json.loads(json.dumps(enc(np.int32(7)))))) is np.int32\n\
@@ -1963,10 +2299,264 @@ sys.exit(1 if fails else 0)
                      assert list(bigger(x, 2)) == [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]\n\
                      import random; assert all(isinstance(v, np.ndarray) for v in variants(x, random.Random(0)))\n\
                      try:\n    enc(np.zeros(1 << 18)); raise SystemExit('big array recorded')\nexcept Unsupported: pass\n\
-                     try:\n    enc(np.array(['a'])); raise SystemExit('str array recorded')\nexcept Unsupported: pass\n";
+                     try:\n    enc(np.array(['a'])); raise SystemExit('str array recorded')\nexcept Unsupported: pass\n\
+                     # NaN and infinity in a NumPy scalar are written like any float's, as valid JSON\n\
+                     for odd in (np.float64('nan'), np.float32('inf'), np.float64('-inf')):\n\
+                     \x20   back = dec(json.loads(json.dumps(enc(odd), allow_nan=False)))\n\
+                     \x20   assert type(back) is type(odd) and same(odd, back), (odd, back)\n\
+                     assert enc(np.float64('nan')) == {'$npscalar': ['<f8', {'$float': 'nan'}]} == enc(np.float64('nan'))\n\
+                     assert enc(np.float64(2.5)) == {'$npscalar': ['<f8', 2.5]} and dec({'$npscalar': ['<f8', 2.5]}) == 2.5\n\
+                     Recorder = ns['Recorder']\n\
+                     rec = Recorder(5, 0)\n\
+                     double = rec.wrap(lambda x: x * 2)\n\
+                     double(np.float64('nan')); double(np.float32('inf')); double(np.float64(1.5))\n\
+                     assert not rec.mutates and rec.skipped == 0 and len(rec.kept) == 3, (rec.mutates, rec.skipped, rec.unsupported)\n\
+                     import tempfile, shutil\n\
+                     tmp = tempfile.mkdtemp()\n\
+                     try:\n\
+                     \x20   out, meta = os.path.join(tmp, 'rec.jsonl'), os.path.join(tmp, 'rec.meta.json')\n\
+                     \x20   rec.write(out, meta)\n\
+                     \x20   def strict(c):\n\
+                     \x20       raise ValueError('not JSON: ' + c)\n\
+                     \x20   with open(out, encoding='utf-8') as f:\n\
+                     \x20       assert len([json.loads(l, parse_constant=strict) for l in f]) == 3\n\
+                     finally:\n\
+                     \x20   shutil.rmtree(tmp, ignore_errors=True)\n";
         let out = Command::new(python).args(["-I", "-c", check]).arg(&runner).output().unwrap();
         let _ = fs::remove_file(&runner);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn verify_gives_up_on_edge_inputs_the_original_never_returns_on() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fa-hang-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("runner.py"), RUNNER).unwrap();
+        // -1 // 10 is -1: the made-up edge input -1 sends this loop round forever
+        fs::write(
+            dir.join("work.py"),
+            "def digit_sum(n: int) -> int:\n    s = 0\n    while n:\n        s += n % 10\n        n //= 10\n    return s\n",
+        )
+        .unwrap();
+        fs::write(dir.join("lib/fa_digit_sum.py"), "def digit_sum(n):\n    return sum(int(c) for c in str(n))\n")
+            .unwrap();
+        fs::write(
+            dir.join("cases.jsonl"),
+            "{\"args\": [123], \"kwargs\": {}, \"result\": 6}\n{\"args\": [4567], \"kwargs\": {}, \"result\": 22}\n",
+        )
+        .unwrap();
+        let job = json!({
+            "base": dir, "libdir": dir.join("lib"), "ext": "fa_digit_sum", "module": "work",
+            "module_file": dir.join("work.py"), "func": "digit_sum", "owner": null,
+            "cases": dir.join("cases.jsonl"), "held_out": 0, "out": dir.join("verify.json"), "budget": 0.1,
+        });
+        fs::write(dir.join("job.json"), job.to_string()).unwrap();
+        let mut cmd = Command::new(python);
+        cmd.arg(dir.join("runner.py")).arg("verify").arg(dir.join("job.json")).current_dir(&dir).stdin(Stdio::null());
+        let started = std::time::Instant::now();
+        let ran = crate::util::output_for(&mut cmd, "python", Some(Duration::from_secs(90)), Duration::from_secs(5));
+        let took = started.elapsed().as_secs_f64();
+        let report = fs::read_to_string(dir.join("verify.json"));
+        let _ = fs::remove_dir_all(&dir);
+        let (out, killed) = ran.unwrap();
+        assert!(!killed, "verify was still running after 90s: an edge input the original never returns on hung it");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_str(&report.unwrap()).unwrap();
+        assert_eq!(report["failed"], 0, "{report}");
+        assert_eq!(report["edges"], 2, "0 and 1 are kept, -1 is given up on: {report}");
+        assert!(took < 30.0, "{took}");
+    }
+
+    #[test]
+    fn recording_never_breaks_the_app() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fa-recording-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("runner.py"), RUNNER).unwrap();
+        fs::write(
+            dir.join("tree.py"),
+            "from dataclasses import dataclass, field\nfrom typing import Optional\n\n\
+             @dataclass\nclass Node:\n    value: int\n    parent: Optional['Node']\n    children: list\n\n\
+             @dataclass\nclass P:\n    a: int\n    b: int = field(init=False)\n\n\
+             def total(n):\n    return n.value + sum(total(c) for c in n.children)\n",
+        )
+        .unwrap();
+        let check = "import runpy, sys, os, json, tempfile, shutil\n\
+                     d = sys.argv[1]; sys.path.insert(0, d)\n\
+                     ns = runpy.run_path(os.path.join(d, 'runner.py'))\n\
+                     Recorder, enc, Unsupported = ns['Recorder'], ns['enc'], ns['Unsupported']\n\
+                     import tree\n\
+                     rec = Recorder(10, 0)\n\
+                     root = tree.Node(1, None, []); root.children.append(tree.Node(2, root, []))\n\
+                     assert rec.wrap(tree.total)(root) == 3, 'a parent back-pointer made the wrapper raise'\n\
+                     cyc = []; cyc.append(cyc)\n\
+                     assert rec.wrap(len)(cyc) == 1, 'a list that holds itself'\n\
+                     deep = []\n\
+                     for _ in range(5000): deep = [deep]\n\
+                     assert rec.wrap(lambda x: 1)(deep) == 1, 'nested deeper than the recursion limit'\n\
+                     assert rec.wrap(lambda x: 7)(tree.P.__new__(tree.P)) == 7, 'a dataclass field that was never set'\n\
+                     assert rec.wrap(len)('\\ud800x') == 2, 'a str with a lone surrogate'\n\
+                     assert list(rec.wrap(lambda: {'\\ud800': 1})()) == ['\\ud800'], 'one as a result'\n\
+                     assert rec.wrap(lambda x: x + 1)(1) == 2\n\
+                     assert (rec.calls, rec.skipped, len(rec.kept)) == (7, 6, 1), (rec.calls, rec.skipped, rec.unsupported)\n\
+                     for odd in ('\\ud800', cyc, tree.P.__new__(tree.P)):\n\
+                     \x20   try:\n\
+                     \x20       enc(odd); raise SystemExit('recorded %r' % (odd,))\n\
+                     \x20   except (Unsupported, RecursionError): pass\n\
+                     rec.kept.append({'args': [float('nan')], 'kwargs': {}, 'result': 1})  # not valid JSON\n\
+                     tmp = tempfile.mkdtemp()\n\
+                     try:\n\
+                     \x20   out, meta = os.path.join(tmp, 'rec.jsonl'), os.path.join(tmp, 'rec.meta.json')\n\
+                     \x20   rec.write(out, meta)\n\
+                     \x20   with open(out, encoding='utf-8') as f:\n\
+                     \x20       assert len([json.loads(l) for l in f]) == 1\n\
+                     \x20   with open(meta, encoding='utf-8') as f:\n\
+                     \x20       m = json.load(f)\n\
+                     finally:\n\
+                     \x20   shutil.rmtree(tmp, ignore_errors=True)\n\
+                     assert (m['calls'], m['kept'], m['skipped']) == (7, 1, 7), m\n\
+                     for why in ('str with lone surrogates', 'dataclass with an unset field', 'value nested too deeply or containing itself'):\n\
+                     \x20   assert why in m['unsupported'], m['unsupported']\n";
+        let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn bytearrays_are_replayed_as_bytearrays() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let runner = std::env::temp_dir().join(format!("fa-runner-bytearray-{}.py", std::process::id()));
+        fs::write(&runner, RUNNER).unwrap();
+        let check = "import json, random, runpy, sys\n\
+                     ns = runpy.run_path(sys.argv[1])\n\
+                     enc, dec, edges, small, bigger, variants = (ns[k] for k in ('enc', 'dec', 'edges', 'small', 'bigger', 'variants'))\n\
+                     b = bytearray(b'abc')\n\
+                     assert enc(b) == {'$bytearray': 'YWJj'} and enc(b'abc') == {'$bytes': 'YWJj'}\n\
+                     back = dec(json.loads(json.dumps(enc(b))))\n\
+                     assert type(back) is bytearray and back == b, back\n\
+                     assert type(dec(json.loads(json.dumps(enc(b'abc'))))) is bytes\n\
+                     assert [type(e) for e in edges(b)] == [bytearray] * 3 and edges(b)[1:] == [b'abc\\x00', b'\\xffabc']\n\
+                     assert type(small(bytearray(100))) is bytearray and len(small(bytearray(100))) == 64\n\
+                     assert type(bigger(b, 4)) is bytearray and len(bigger(b, 4)) == 12\n\
+                     assert variants(b, random.Random(0)) and all(type(v) is bytearray for v in variants(b, random.Random(0)))\n";
+        let out = Command::new(python).args(["-I", "-c", check]).arg(&runner).output().unwrap();
+        let _ = fs::remove_file(&runner);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn decorated_functions_are_blocked_and_still_recorded() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fa-decorated-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("runner.py"), RUNNER).unwrap();
+        fs::write(
+            dir.join("deco.py"),
+            "import functools\nfrom functools import lru_cache\n\n\
+             @lru_cache(maxsize=None)\ndef cached(n: int) -> int:\n    return n * 2\n\n\
+             @functools.cache\ndef cached2(n: int) -> int:\n    return n * 3\n\n\
+             def timed(f):\n    @functools.wraps(f)\n    def inner(*a, **k):\n        return f(*a, **k)\n    return inner\n\n\
+             @timed\ndef logged(n: int) -> int:\n    return n + 1\n\n\
+             def plain(n: int) -> int:\n    return n - 1\n\n\
+             class Text:\n    @staticmethod\n    def lev(a: str) -> int:\n        return len(a)\n\n\
+             \x20   @classmethod\n    def make(cls, a: str) -> int:\n        return len(a)\n",
+        )
+        .unwrap();
+        let check = "import ast, runpy, sys, os\n\
+                     d = sys.argv[1]; sys.path.insert(0, d)\n\
+                     ns = runpy.run_path(os.path.join(d, 'runner.py'))\n\
+                     describe, Recorder = ns['describe'], ns['Recorder']\n\
+                     f = os.path.join(d, 'deco.py')\n\
+                     lines = {n.name: n.lineno for n in ast.walk(ast.parse(open(f).read())) if isinstance(n, ast.FunctionDef)}\n\
+                     why = ': the port would replace the decorator too'\n\
+                     for name, deco in (('cached', 'lru_cache(maxsize=None)'), ('cached2', 'functools.cache'), ('logged', 'timed')):\n\
+                     \x20   info = describe(f, lines[name], name, None, d)\n\
+                     \x20   assert info['blockers'] == ['decorated with @' + deco + why] and info['portability'] == 0.0, (name, info['blockers'])\n\
+                     for name in ('plain', 'lev', 'make'):\n\
+                     \x20   info = describe(f, lines[name], name, None, d)\n\
+                     \x20   assert info['blockers'] == [], (name, info['blockers'])\n\
+                     import deco\n\
+                     rec = Recorder(5, 0)\n\
+                     job = {'module': 'deco', 'func': 'cached', 'owner': None}\n\
+                     rec.install(job)\n\
+                     assert deco.cached(2) == 4 and deco.cached(2) == 4 and rec.calls == 2, 'an lru_cache was not recorded'\n\
+                     rec.install(job)  # already wrapped: not twice\n\
+                     assert deco.cached(3) == 6 and rec.calls == 3 and len(rec.kept) == 3, (rec.calls, len(rec.kept))\n\
+                     rec2 = Recorder(5, 0)\n\
+                     rec2.install({'module': 'deco', 'func': 'logged', 'owner': None})\n\
+                     assert deco.logged(1) == 2 and rec2.calls == 1, 'a functools.wraps decorator was not recorded'\n";
+        let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn resolve_reads_a_non_ascii_interpreter_path_whatever_the_console_encoding() {
+        let Some(python) = ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            eprintln!("no python on PATH, skipping");
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("fa-resolve-{}", std::process::id()));
+        let venv = base.join("Dánièle").join("venv");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let made = Command::new(python).args(["-m", "venv", "--without-pip"]).arg(&venv).output();
+        if !made.is_ok_and(|o| o.status.success()) {
+            eprintln!("can't make a virtualenv here, skipping");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let venv_python = venv.join(if cfg!(windows) { "Scripts" } else { "bin" }).join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
+        let site = Command::new(&venv_python)
+            .args(["-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"])
+            .output()
+            .unwrap();
+        let site = PathBuf::from(String::from_utf8_lossy(&site.stdout).trim());
+        assert!(site.is_dir(), "no site-packages in the virtualenv: {site:?}");
+        // this machine's console is in the ANSI code page, unless Python is told to write UTF-8: the
+        // default of a Windows pipe before Python 3.15
+        fs::write(
+            site.join("sitecustomize.py"),
+            "import os, sys\nif not os.environ.get('PYTHONIOENCODING') and os.environ.get('PYTHONUTF8') != '1':\n    sys.stdout.reconfigure(encoding='cp1252')\n",
+        )
+        .unwrap();
+        let resolved = resolve(&venv_python.to_string_lossy(), &[], &base);
+        let _ = fs::remove_dir_all(&base);
+        let exe = resolved.unwrap();
+        assert!(exe.contains("Dánièle"), "the interpreter path came back as {exe}");
     }
 
     #[test]

@@ -10,14 +10,14 @@
 use crate::backend::{self, Lang};
 use crate::hotspot::Hotspot;
 use crate::state::{Ctx, Failure, Micro, Port, Verify};
-use crate::util::{self, combined, output, tail};
+use crate::util::{self, combined, tail};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 /// What changes from one C-bridge language to the next.
 pub struct Flavor {
@@ -38,13 +38,7 @@ pub struct Flavor {
 
 pub fn snake(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    match s.as_str() {
-        "type" | "match" | "fn" | "ref" | "move" | "loop" | "mod" | "use" | "impl" | "self" | "box" | "gen" | "in"
-        | "where" | "trait" | "struct" | "enum" | "crate" | "super" | "unsafe" | "async" | "await" | "dyn" => {
-            format!("r#{s}")
-        }
-        _ => s,
-    }
+    util::rust_ident(&s)
 }
 
 /// How NaN and infinity travel in the JSON: the tag, then the names for NaN, +inf and -inf.
@@ -271,6 +265,10 @@ fn half() -> f64 {
     0.5
 }
 
+/// How long the child may spend replaying the recorded calls before the port is taken for an endless loop.
+/// A port that is merely slow still has its results: they are written before the timing starts.
+const REPLAY_LIMIT: Duration = Duration::from_secs(120);
+
 /// Build-and-check for C-bridge ports: replays the recordings in a child process.
 pub fn verify(ctx: &Ctx, port: &Port, loose_empty: bool) -> Result<Verify> {
     let dir = ctx.crate_dir(port);
@@ -285,25 +283,43 @@ pub fn verify(ctx: &Ctx, port: &Port, loose_empty: bool) -> Result<Verify> {
     let job_path = dir.join("job-verify.json");
     fs::write(&job_path, serde_json::to_vec_pretty(&job)?)?;
     let me = std::env::current_exe().context("finding fast-anything itself")?;
-    let run = output(Command::new(me).arg("__replay").arg(&job_path), "fast-anything")?;
-    let mut v = if run.status.success() && out.exists() {
-        serde_json::from_str::<Verify>(&fs::read_to_string(&out)?).context("reading verify results")?
-    } else {
-        let total = util::count_lines(&replay.cases);
-        Verify {
-            total,
-            failed: total,
-            failures: vec![Failure {
-                case: 0,
-                call: format!("{}(...) (replaying the recorded calls)", port.func),
-                expected: "the same results".into(),
-                got: format!("the port crashed ({}): {}", run.status, tail(&combined(&run), 12)),
-            }],
-            ..Verify::default()
-        }
-    };
+    let (run, killed) = util::output_for(
+        Command::new(me).arg("__replay").arg(&job_path),
+        "fast-anything",
+        Some(REPLAY_LIMIT),
+        Duration::ZERO,
+    )?;
+    let mut v = replay_verdict(&run, killed, &out, &replay.cases, &port.func)?;
     v.built = true;
     Ok(v)
+}
+
+/// What the replay child left behind: its results, or why there are none.
+fn replay_verdict(run: &Output, killed: bool, out: &Path, cases: &Path, func: &str) -> Result<Verify> {
+    // a child that had to be stopped still has the results, if it got as far as the timing
+    if (run.status.success() || killed) && out.exists() {
+        return serde_json::from_str(&fs::read_to_string(out)?).context("reading verify results");
+    }
+    let total = util::count_lines(cases);
+    let got = if killed {
+        format!(
+            "the port did not finish replaying the recorded calls in {}s (an infinite loop on some input?)",
+            REPLAY_LIMIT.as_secs()
+        )
+    } else {
+        format!("the port crashed ({}): {}", run.status, tail(&combined(run), 12))
+    };
+    Ok(Verify {
+        total,
+        failed: total,
+        failures: vec![Failure {
+            case: 0,
+            call: format!("{func}(...) (replaying the recorded calls)"),
+            expected: "the same results".into(),
+            got,
+        }],
+        ..Verify::default()
+    })
 }
 
 type FaCall = unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8;
@@ -322,14 +338,23 @@ pub fn replay(job_path: &Path) -> Result<()> {
     let lib =
         unsafe { libloading::Library::new(&job.lib) }.with_context(|| format!("loading {}", job.lib.display()))?;
     // C ports also take plain C values (see cfamily/typed.rs): replay and time that, as the app calls it
+    // SAFETY: fa_call_typed (or fa_call) and fa_free are exported by the crate fast-anything just built, with the
+    // FaCall and FaFree signatures; the Symbols borrow `lib`, which outlives them.
     let call: libloading::Symbol<FaCall> =
         unsafe { lib.get(b"fa_call_typed").or_else(|_| lib.get(b"fa_call")) }.context("fa_call missing")?;
+    // SAFETY: as above.
     let free: libloading::Symbol<FaFree> = unsafe { lib.get(b"fa_free") }.context("fa_free missing")?;
+    // SAFETY: fa_time_typed, where the crate has one, has the FaTime signature; absent means None.
     let time: Option<libloading::Symbol<FaTime>> = unsafe { lib.get(b"fa_time_typed") }.ok();
     let invoke = |input: &[u8]| -> std::result::Result<Value, String> {
         let mut n = 0usize;
+        // SAFETY: input is valid for input.len() bytes and n is a writable usize. A reply is a buffer of n bytes
+        // that the library owns: it is copied out here, and (p, n) then goes back to fa_free exactly once.
         let bytes = unsafe {
             let p = call(input.as_ptr(), input.len(), &mut n);
+            if p.is_null() {
+                return Err("the port returned no reply".to_string());
+            }
             let bytes = std::slice::from_raw_parts(p, n).to_vec();
             free(p, n);
             bytes
@@ -399,6 +424,8 @@ pub fn replay(job_path: &Path) -> Result<()> {
     }
 
     let mut v = Verify { total: cases.len(), derived, edges, passed, failed, failures, ..Verify::default() };
+    // the verdict is known: keep it on disk, in case a port that answers but never finishes the timing is stopped
+    fs::write(&job.out, serde_json::to_vec(&v)?)?;
     let original_ns = fs::read_to_string(&job.meta)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -407,6 +434,7 @@ pub fn replay(job_path: &Path) -> Result<()> {
         let rust_ns = match &time {
             Some(time) => {
                 let all = serde_json::to_vec(&typed_inputs)?;
+                // SAFETY: all is alive for the whole call and the length passed is all.len().
                 unsafe { time(all.as_ptr(), all.len(), job.budget) }
             }
             None => {
@@ -493,19 +521,33 @@ fn close(x: f64, y: f64, scale: f64) -> bool {
 /// sits in .fast/backup until then, so even a killed run is undone by the next one.
 pub struct Patches {
     dir: PathBuf,
-    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    files: Vec<(usize, PathBuf, Option<Vec<u8>>)>,
+    next: usize,
+    lock: fs::File,
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 impl Patches {
     pub fn new(ctx: &Ctx) -> Result<Patches> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(ctx.fast.join("backup.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("another Fast Anything run is temporarily editing this project")?;
         let dir = ctx.fast.join("backup");
         restore_leftovers(&dir)?;
         fs::create_dir_all(&dir)?;
-        Ok(Patches { dir, files: Vec::new() })
+        Ok(Patches { dir, files: Vec::new(), next: 0, lock })
     }
 
     fn track(&mut self, path: &Path) -> Result<()> {
-        if self.files.iter().any(|(p, _)| p == path) {
+        if self.files.iter().any(|(_, p, _)| p == path) {
             return Ok(());
         }
         // bytes: source may not be UTF-8 (PHP Latin-1 comments, etc.)
@@ -514,12 +556,15 @@ impl Patches {
         } else {
             None
         };
-        let n = self.files.len();
-        fs::write(self.dir.join(format!("{n}.path")), path.to_string_lossy().as_bytes())?;
+        let n = self.next;
         if let Some(bytes) = &original {
             fs::write(self.dir.join(format!("{n}.orig")), bytes)?;
         }
-        self.files.push((path.to_path_buf(), original));
+        let pending = self.dir.join(format!("{n}.pending"));
+        fs::write(&pending, path.to_string_lossy().as_bytes())?;
+        fs::rename(pending, self.dir.join(format!("{n}.path")))?;
+        self.files.push((n, path.to_path_buf(), original));
+        self.next += 1;
         Ok(())
     }
 
@@ -534,24 +579,31 @@ impl Patches {
 
     pub fn restore(&mut self) -> Result<()> {
         let mut first_err = None;
-        for (path, original) in self.files.drain(..).rev() {
-            let r = match original {
+        let mut retry = Vec::new();
+        for (n, path, original) in self.files.drain(..).rev() {
+            let r = match &original {
                 Some(bytes) => fs::write(&path, bytes),
-                None => fs::remove_file(&path)
-                    .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+                None => remove_if_present(&path),
             };
+            let r = r.and_then(|()| remove_if_present(&self.dir.join(format!("{n}.path"))));
             if let Err(e) = r {
                 first_err.get_or_insert(anyhow::anyhow!(
                     "restoring {}: {e} (a copy is in {})",
                     path.display(),
                     self.dir.display()
                 ));
+                retry.push((n, path, original));
+            } else {
+                let _ = fs::remove_file(self.dir.join(format!("{n}.orig")));
             }
         }
         if let Some(e) = first_err {
+            retry.reverse();
+            self.files = retry;
             return Err(e);
         }
         let _ = fs::remove_dir_all(&self.dir);
+        self.next = 0;
         Ok(())
     }
 }
@@ -559,6 +611,7 @@ impl Patches {
 impl Drop for Patches {
     fn drop(&mut self) {
         let _ = self.restore();
+        let _ = fs2::FileExt::unlock(&self.lock);
     }
 }
 
@@ -572,8 +625,10 @@ fn restore_leftovers(dir: &Path) -> Result<()> {
             if orig.exists() {
                 fs::copy(&orig, &target).with_context(|| format!("restoring {}", target.display()))?;
             } else {
-                let _ = fs::remove_file(&target);
+                remove_if_present(&target).with_context(|| format!("removing {}", target.display()))?;
             }
+            remove_if_present(&p)?;
+            let _ = remove_if_present(&orig);
             crate::ui::warn(format!("restored {} from an interrupted run", target.display()));
         }
     }
@@ -656,6 +711,29 @@ pub fn sibling(file: &Path, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_editor_cannot_restore_an_active_patch() {
+        let root = std::env::temp_dir().join(format!("fa-patch-lock-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("original.txt");
+        fs::write(&file, "original").unwrap();
+        let ctx = Ctx::open(&root).unwrap();
+        let mut patches = Patches::new(&ctx).unwrap();
+        patches.write(&file, "temporary").unwrap();
+        assert!(Patches::new(&ctx).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "temporary");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(patches.restore().is_err());
+        assert_eq!(fs::read(ctx.fast.join("backup/0.orig")).unwrap(), b"original");
+        fs::remove_dir(&file).unwrap();
+        patches.restore().unwrap();
+        drop(patches);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        drop(Patches::new(&ctx).expect("reopen the project after the first editor releases its lock"));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn body_blocks_come_out_byte_for_byte() {
@@ -814,5 +892,60 @@ mod tests {
             assert_eq!(write((7_i64, 2.5_f64, "s", true)), json!([7, 2.5, "s", true]));
             assert_eq!(serde_json::to_string(&write(-0.0_f64)).unwrap(), "-0.0");
         }
+
+        #[test]
+        fn an_f32_result_is_the_f64_it_widens_to() {
+            // what the recorders write for a float (Go widens a float32 the same way), so a faithful port matches exactly
+            assert_eq!(serde_json::to_string(&write(0.1_f32)).unwrap(), "0.10000000149011612");
+            assert_eq!(write(vec![0.5_f32, 1.0]), json!([0.5, 1.0]));
+            assert_eq!(write(Some(f32::MAX)), json!(f64::from(f32::MAX)));
+        }
+    }
+
+    fn exited(code: i32) -> Output {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(code << 8);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(code as u32);
+        Output { status, stdout: Vec::new(), stderr: b"boom".to_vec() }
+    }
+
+    #[test]
+    fn a_replay_that_had_to_be_stopped_says_so() {
+        let root = std::env::temp_dir().join(format!("fa-replay-verdict-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let cases = root.join("cases.jsonl");
+        fs::write(&cases, "{\"args\":[0],\"result\":0}\n{\"args\":[1],\"result\":1}\n{\"args\":[2],\"result\":2}\n")
+            .unwrap();
+        let out = root.join("verify.json");
+        // a port stuck in a loop on one input never gets as far as writing anything
+        let stuck = replay_verdict(&exited(1), true, &out, &cases, "tenth").unwrap();
+        let crashed = replay_verdict(&exited(1), false, &out, &cases, "tenth").unwrap();
+        // one that got through every case, and was stopped while timing, keeps its results
+        fs::write(&out, serde_json::to_vec(&Verify { total: 3, passed: 3, ..Verify::default() }).unwrap()).unwrap();
+        let timed_out = replay_verdict(&exited(1), true, &out, &cases, "tenth").unwrap();
+        let finished = replay_verdict(&exited(0), false, &out, &cases, "tenth").unwrap();
+        let crashed_after = replay_verdict(&exited(1), false, &out, &cases, "tenth").unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!((stuck.total, stuck.failed), (3, 3));
+        assert!(stuck.failures[0].got.contains("did not finish replaying"), "{}", stuck.failures[0].got);
+        assert!(crashed.failures[0].got.starts_with("the port crashed"), "{}", crashed.failures[0].got);
+        assert!(crashed.failures[0].got.contains("boom"));
+        assert_eq!((timed_out.passed, timed_out.failed), (3, 0));
+        assert_eq!((finished.passed, finished.failed), (3, 0));
+        assert_eq!(crashed_after.failed, 3);
+    }
+
+    #[test]
+    fn snake_produces_valid_rust_2024_identifiers() {
+        for kw in ["self", "super", "crate", "Self"] {
+            let id = snake(kw);
+            assert_eq!(id, format!("{kw}_"), "{kw} cannot be a raw identifier in Rust");
+        }
+        for kw in ["type", "for", "const", "let", "mut", "return", "final", "override", "abstract", "become", "try"] {
+            assert_eq!(snake(kw), format!("r#{kw}"), "{kw} must be raw-escaped");
+        }
+        assert_eq!(snake("_"), "__");
+        assert_eq!(snake("1st"), "_1st");
     }
 }

@@ -17,6 +17,9 @@ module FastAnything
     when Float then v.finite? ? v : { "$float" => v.to_s }
     when String
       s = v.encoding == Encoding::UTF_8 ? v : v.encode(Encoding::UTF_8)
+      # a copy: the function may change its String in place (s << "!"), and the recording must keep
+      # the value it was called with (a frozen String can't change, and encode already copies)
+      s = s.dup if s.equal?(v) && !v.frozen?
       raise Unsupported, "binary String" unless s.valid_encoding?
       s
     when Array then v.map { |x| enc(x) }

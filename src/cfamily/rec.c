@@ -403,14 +403,13 @@ char *fa_rec_substr(const char *s, size_t off, size_t len) {
 void fa_rec_free(void *p) { free(p); }
 
 static void fa_rec_save(void) {
-    const char *path = getenv("FAST_ANYTHING_RECORD_OUT"), *meta = getenv("FAST_ANYTHING_RECORD_META");
-    FILE *out = path ? fopen(path, "wb") : NULL;
+    FILE *out = fa_open_out("FAST_ANYTHING_RECORD_OUT");
     if (out) {
         for (size_t i = 0; i < fa_nkept; i++) fprintf(out, "%s\n", fa_kept[i]);
         for (size_t i = 0; i < fa_nderived; i++) fprintf(out, "%s\n", fa_derived[i]);
         fclose(out);
     }
-    FILE *m = meta ? fopen(meta, "wb") : NULL;
+    FILE *m = fa_open_out("FAST_ANYTHING_RECORD_META");
     if (m) {
         fprintf(m, "{\"calls\":%lld,\"kept\":%zu,\"skipped\":%lld,\"unsupported\":[%s],\"original_ns\":%.3f}", fa_calls, fa_nkept,
                 fa_skipped, fa_skipped ? "\"NaN, infinity or a string that isn't UTF-8\"" : "", fa_calls ? (double) fa_nanos / (double) fa_calls : 0.0);

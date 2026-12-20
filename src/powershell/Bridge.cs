@@ -454,10 +454,18 @@ namespace FastAnything
         static readonly object Gate = new object();
         static readonly Stopwatch Clock = Stopwatch.StartNew();
 
-        [ThreadStatic] static int[] stackFn;
-        [ThreadStatic] static long[] stackStart;
-        [ThreadStatic] static long[] stackChild;
-        [ThreadStatic] static int top;
+        /// One thread's stack of running calls. Every thread's is kept in All, so that Save, which
+        /// runs on whichever thread ends the app (the --duration timer's), sees the calls still
+        /// running on the others.
+        sealed class Frames
+        {
+            public int[] Fn = new int[32];
+            public long[] Start = new long[32], Child = new long[32];
+            public volatile int Top;
+        }
+
+        [ThreadStatic] static Frames mine;
+        static readonly List<Frames> All = new List<Frames>();
 
         public static int Add(ScriptBlock f, int n)
         {
@@ -478,59 +486,82 @@ namespace FastAnything
 
         public static void Enter(int n)
         {
-            if (stackFn == null) { stackFn = new int[256]; stackStart = new long[256]; stackChild = new long[256]; }
-            if (top == stackFn.Length)
+            Frames f = mine;
+            if (f == null)
             {
-                Array.Resize(ref stackFn, top * 2);
-                Array.Resize(ref stackStart, top * 2);
-                Array.Resize(ref stackChild, top * 2);
+                f = new Frames();
+                lock (Gate) All.Add(f);
+                mine = f;
             }
-            stackFn[top] = n;
-            stackChild[top] = 0;
+            int top = f.Top;
+            if (top == f.Fn.Length)
+            {
+                Array.Resize(ref f.Fn, top * 2);
+                Array.Resize(ref f.Start, top * 2);
+                Array.Resize(ref f.Child, top * 2);
+            }
+            f.Fn[top] = n;
+            f.Child[top] = 0;
             depth[n]++;
-            stackStart[top++] = Clock.ElapsedTicks;
+            f.Start[top] = Clock.ElapsedTicks;
+            f.Top = top + 1; // last: Save, on another thread, only reads what is below Top
         }
 
         public static void Leave()
         {
             long now = Clock.ElapsedTicks;
-            if (top == 0) return;
-            int n = stackFn[--top];
-            long took = now - stackStart[top];
+            Frames f = mine;
+            if (f == null || f.Top == 0) return;
+            int top = f.Top - 1;
+            int n = f.Fn[top];
+            long took = now - f.Start[top];
             lock (Gate)
             {
                 calls[n]++;
-                own[n] += took - stackChild[top];
+                own[n] += took - f.Child[top];
                 if (--depth[n] == 0) cum[n] += took; // recursion counts once, from the outermost call
+                if (top > 0) f.Child[top - 1] += took;
+                f.Top = top; // with the totals: Save never sees the call both running and finished
             }
-            if (top > 0) stackChild[top - 1] += took;
         }
 
         /// {"wall": seconds, "stats": {"<n>": [calls, own seconds, total seconds]}}. Calls still
         /// running (the app was stopped) count up to now.
         public static void Save(string path, double wall)
         {
-            long now = Clock.ElapsedTicks;
             StringBuilder sb = new StringBuilder();
             CultureInfo inv = CultureInfo.InvariantCulture;
             lock (Gate)
             {
                 long[] c = (long[])calls.Clone(), o = (long[])own.Clone(), t = (long[])cum.Clone();
                 bool[] seen = new bool[c.Length];
-                long child = 0;
-                for (int i = top - 1; i >= 0; i--)
+                // the calls still running, on every thread: each stack from its innermost call out
+                Frames[] stacks = All.ToArray();
+                int[] tops = new int[stacks.Length];
+                for (int k = 0; k < stacks.Length; k++) tops[k] = stacks[k].Top;
+                long now = Clock.ElapsedTicks; // after the tops: a call below one started before now
+                for (int k = 0; k < stacks.Length; k++)
                 {
-                    int n = stackFn[i];
-                    long took = now - stackStart[i];
-                    c[n]++;
-                    o[n] += took - stackChild[i] - child;
-                    child = took - stackChild[i];
-                    if (!seen[n]) { seen[n] = true; }
+                    Frames f = stacks[k];
+                    long inner = 0; // the running call just inside this one
+                    for (int i = tops[k] - 1; i >= 0; i--)
+                    {
+                        int n = f.Fn[i];
+                        long took = now - f.Start[i];
+                        c[n]++;
+                        o[n] += took - f.Child[i] - inner;
+                        inner = took;
+                        seen[n] = true;
+                    }
                 }
-                for (int i = 0; i < top; i++)
+                for (int k = 0; k < stacks.Length; k++)
                 {
-                    int n = stackFn[i];
-                    if (seen[n]) { t[n] += now - stackStart[i]; seen[n] = false; }
+                    Frames f = stacks[k];
+                    for (int i = 0; i < tops[k]; i++)
+                    {
+                        int n = f.Fn[i];
+                        if (seen[n]) { t[n] += now - f.Start[i]; seen[n] = false; }
+                    }
                 }
                 sb.Append("{\"wall\":").Append(wall.ToString("R", inv)).Append(",\"stats\":{");
                 bool first = true;

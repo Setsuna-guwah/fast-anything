@@ -479,6 +479,122 @@ mod tests {
     }
 
     #[test]
+    fn same_named_methods_in_one_file_are_profiled_apart() {
+        let Ok(ruby) = resolve("ruby", Path::new(".")) else {
+            eprintln!("no Ruby 3.3+ on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-rb-samename-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lib = "module Fast\n  def self.call(x)\n    x + 1\n  end\nend\n\nclass Slow\n  def call(n)\n    (0...n).sum { |i| i * i % 7 }\n  end\nend\n";
+        let app = "require_relative \"lib\"\n\nt = 0\n200.times { |i| t += Fast.call(i) }\n20.times { t += Slow.new.call(20_000) }\nputs t\n";
+        fs::write(dir.join("lib.rb"), lib).unwrap();
+        fs::write(dir.join("app.rb"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let p = profile(&ctx, &ruby, &["app.rb".into()], None);
+        let _ = fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        let mut calls: Vec<_> = p
+            .functions
+            .iter()
+            .filter(|f| f.name == "call")
+            .map(|f| (f.line, f.ncalls, f.blockers.is_empty()))
+            .collect();
+        calls.sort();
+        // Fast.call (portable) and Slow#call (an instance method) are two rows, not one
+        assert_eq!(calls, [(2, 200, true), (8, 20, false)], "{:?}", p.functions);
+    }
+
+    #[test]
+    fn scan_applies_the_ruby_options_that_change_what_loads() {
+        let Ok(ruby) = resolve("ruby", Path::new(".")) else {
+            eprintln!("no Ruby 3.3+ on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-rb-options-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let util = "module Util\n  def self.sq(x)\n    x * x\n  end\nend\n";
+        let loop_sq = "t = 0\n300.times { |i| t += Util.sq(i) }\nputs t\n";
+        fs::write(dir.join("lib/util.rb"), util).unwrap();
+        fs::write(dir.join("app.rb"), format!("require \"util\"\n\n{loop_sq}")).unwrap();
+        fs::write(dir.join("bare.rb"), loop_sq).unwrap();
+        fs::write(
+            dir.join("sub/app.rb"),
+            "def twice(x)\n  x * 2\nend\n\nt = 0\n300.times { |i| t += twice(i) }\nputs t\n",
+        )
+        .unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let run = |args: &[&str], func: &str| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let p = profile(&ctx, &ruby, &args, None).map_err(|e| format!("{args:?}: {e:#}"))?;
+            p.functions
+                .iter()
+                .find(|f| f.name == func && f.ncalls == 300)
+                .map(|f| f.file.clone())
+                .ok_or(format!("{args:?}: {:?}", p.functions))
+        };
+        let results = [
+            run(&["-I", "lib", "app.rb"], "sq"),
+            run(&["-Ilib", "app.rb"], "sq"),
+            // -r loads the library before the script, which doesn't require it
+            run(&["-I", "lib", "-r", "util", "bare.rb"], "sq"),
+            run(&["-Ilib", "-rutil", "bare.rb"], "sq"),
+            run(&["-C", "sub", "app.rb"], "twice"),
+        ];
+        let _ = fs::remove_dir_all(&dir);
+        let files: Vec<String> = results.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(files, ["lib/util.rb", "lib/util.rb", "lib/util.rb", "lib/util.rb", "sub/app.rb"]);
+    }
+
+    #[test]
+    fn the_recorder_keeps_arguments_a_function_changes_in_place() {
+        let Ok(ruby) = resolve("ruby", Path::new(".")) else {
+            eprintln!("no Ruby 3.3+ on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-rb-mutate-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lib = "module Shout\n  def self.shout(s)\n    s << \"!\"\n    s.upcase.length\n  end\nend\n";
+        let app = "require_relative \"shout\"\n\nt = 0\n5.times { t += Shout.shout(+\"hello\") }\nputs t\n";
+        fs::write(dir.join("shout.rb"), lib).unwrap();
+        fs::write(dir.join("app.rb"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let run = || {
+            let p = profile(&ctx, &ruby, &["app.rb".into()], None)?;
+            let f = p.functions.iter().find(|f| f.name == "shout").context("no shout in the profile")?.clone();
+            let hs = Hotspot {
+                id: "shout.shout".into(),
+                file: "shout.rb".into(),
+                name: "shout".into(),
+                module: Some("shout".into()),
+                owner: f.owner.clone(),
+                params: f.params.clone(),
+                ..Hotspot::default()
+            };
+            let out = dir.join("cases.jsonl");
+            let rec = record(&ctx, &ruby, &["app.rb".into()], &hs, &out, 50)?;
+            anyhow::Ok((rec, fs::read_to_string(&out)?))
+        };
+        let got = run();
+        let _ = fs::remove_dir_all(&dir);
+        let (rec, cases) = got.unwrap();
+        // the call's own values, not what the function did to them
+        assert!(rec.mutates, "{cases}");
+        assert!(!cases.is_empty() && cases.lines().all(|l| l.contains(r#""args":["hello"]"#)), "{cases}");
+        assert!(cases.lines().all(|l| l.contains(r#""result":6"#)), "{cases}");
+    }
+
+    #[test]
     fn ruby_defaults_become_json() {
         assert_eq!(default_json("2").as_deref(), Some("2"));
         assert_eq!(default_json("1_000").as_deref(), Some("1000"));

@@ -302,6 +302,134 @@ fn split_frame(frame: &str) -> Option<(&str, &str)> {
     Some((class, name))
 }
 
+/// The parameter types a frame lists: "Ns.C.M(int32,class System.Collections.Generic.List`1<int32>)" ->
+/// ["int32", "class System.Collections.Generic.List`1<int32>"].
+fn frame_params(frame: &str) -> Vec<&str> {
+    let list = frame.find('(').and_then(|open| frame.get(open + 1..frame.rfind(')')?)).unwrap_or_default();
+    if list.trim().is_empty() {
+        return Vec::new();
+    }
+    let (mut depth, mut start, mut out) = (0i32, 0, Vec::new());
+    for (i, c) in list.char_indices() {
+        match c {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(list[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(list[start..].trim());
+    out
+}
+
+/// A parameter type as C# source writes it, or as a frame lists it, in one spelling to compare the two:
+/// no namespaces, no "class" or "value class", `int` for `Int32` and `int32`, `List<int>` for
+/// "System.Collections.Generic.List`1<int32>", `string?` the same as `string`.
+fn canonical_type(t: &str) -> String {
+    let t = t
+        .replace("unsigned int8", "byte")
+        .replace("unsigned int16", "ushort")
+        .replace("unsigned int32", "uint")
+        .replace("unsigned int64", "ulong");
+    fn simple(word: &str) -> &str {
+        match word {
+            "Int32" | "int32" => "int",
+            "UInt32" => "uint",
+            "Int64" | "int64" => "long",
+            "UInt64" => "ulong",
+            "Int16" | "int16" => "short",
+            "UInt16" => "ushort",
+            "Byte" => "byte",
+            "SByte" | "int8" => "sbyte",
+            "Single" | "float32" => "float",
+            "Double" | "float64" => "double",
+            "Boolean" => "bool",
+            "Char" | "wchar" => "char",
+            "Decimal" => "decimal",
+            "String" => "string",
+            "Object" => "object",
+            _ => word,
+        }
+    }
+    let mut out = String::new();
+    let mut word = String::new();
+    let mut in_arity = false;
+    for c in t.chars() {
+        if in_arity && c.is_ascii_digit() {
+            continue;
+        }
+        in_arity = false;
+        match c {
+            c if c.is_alphanumeric() || c == '_' => word.push(c),
+            // a namespace or an outer class in front of the name
+            '.' | '+' | '/' => word.clear(),
+            '?' => {
+                // int? is a Nullable<int>; on a reference type it only says it may be null
+                let name = simple(&word);
+                const VALUES: [&str; 13] = [
+                    "int", "uint", "long", "ulong", "short", "ushort", "byte", "sbyte", "float", "double", "bool",
+                    "char", "decimal",
+                ];
+                if VALUES.contains(&name) {
+                    out.push_str(&format!("Nullable<{name}>"));
+                } else {
+                    out.push_str(name);
+                }
+                word.clear();
+            }
+            c if c.is_whitespace() => {
+                // "class X" and "value class X" say what kind of type X is
+                if word == "class" || word == "value" {
+                    word.clear();
+                }
+            }
+            '&' => {}
+            c => {
+                out.push_str(simple(&word));
+                word.clear();
+                in_arity = c == '`';
+                if !in_arity {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.push_str(simple(&word));
+    out
+}
+
+/// The method a frame is, among the overloads of its class and name. Its frame lists the parameter types, so
+/// the overload is the one with the same count and types; code the compiler wrote for a method (a lambda, an
+/// async state machine) has a parameter list of its own, so it can't tell the overloads apart. Left with
+/// several, the one with the fewest blockers: a ranking should show a method that can be ported if there is one.
+fn overload(methods: &[Method], same_name: &[usize], frame: &str) -> Option<usize> {
+    let head = frame.split('(').next().and_then(|h| h.rsplit_once('.'));
+    let plain = head.is_some() && head == split_frame(frame);
+    let mut found = same_name.to_vec();
+    if found.len() > 1 && plain {
+        let listed = frame_params(frame);
+        found = narrowed(found, |i| methods[i].params.len() == listed.len());
+        let listed: Vec<String> = listed.into_iter().map(canonical_type).collect();
+        found = narrowed(found, |i| {
+            methods[i]
+                .params
+                .iter()
+                .zip(&listed)
+                .all(|(p, l)| p.annotation.as_deref().map(canonical_type).as_ref() == Some(l))
+        });
+    }
+    found.into_iter().min_by_key(|&i| (methods[i].blockers.len(), i))
+}
+
+/// The candidates that pass the test, or all of them when none does: the frame is of one of them.
+fn narrowed(candidates: Vec<usize>, test: impl Fn(usize) -> bool) -> Vec<usize> {
+    let passed: Vec<usize> = candidates.iter().copied().filter(|&i| test(i)).collect();
+    if passed.is_empty() { candidates } else { passed }
+}
+
 /// A sample of a thread that was waiting (a blocked Main, an idle thread-pool worker), not working. The wait can
 /// sit a frame or two under the leaf, in the call into the OS that does it.
 fn idle(frames: &[String]) -> bool {
@@ -346,10 +474,12 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         crate::ui::line(format!("  stopping it after {d}s"));
         // the helper's startup hook ends the app from inside, so its trace is complete
         let hook = tools(dotnet)?;
-        let hooks = match std::env::var_os("DOTNET_STARTUP_HOOKS") {
-            Some(theirs) => std::env::join_paths([hook.into_os_string(), theirs])?,
-            None => hook.into_os_string(),
-        };
+        // theirs is already a list, so it's split first: joined whole it would hold the separator (#212)
+        let mut entries = vec![hook];
+        if let Some(theirs) = std::env::var_os("DOTNET_STARTUP_HOOKS") {
+            entries.extend(std::env::split_paths(&theirs));
+        }
+        let hooks = util::join_search_path(entries).context("the C# helper can't be started with --duration")?;
         cmd.env("DOTNET_STARTUP_HOOKS", hooks).env("FAST_ANYTHING_STOP_AFTER_MS", ((d * 1000.0) as u64).to_string());
     }
     let started = Instant::now();
@@ -391,11 +521,19 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
 
     let proj = run.csproj(&ctx.root)?;
     let methods = describe(ctx, dotnet, proj.parent().unwrap_or(&ctx.root))?;
-    let mut by_name: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for (i, m) in methods.iter().enumerate() {
-        by_name.entry((m.class.as_str(), m.name.as_str())).or_insert(i);
+        by_name.entry((m.class.as_str(), m.name.as_str())).or_default().push(i);
     }
-    let resolve = |f: &str| split_frame(f).and_then(|k| by_name.get(&k).copied());
+    // each distinct frame once: an overload is picked by comparing parameter lists
+    let mut frames = HashMap::<&str, Option<usize>>::new();
+    for f in stacks.iter().flat_map(|s| &s.frames) {
+        frames.entry(f.as_str()).or_insert_with(|| {
+            let same_name = split_frame(f).and_then(|k| by_name.get(&k))?;
+            overload(&methods, same_name, f)
+        });
+    }
+    let resolve = |f: &str| frames.get(f).copied().flatten();
     // threads that ran the app's own code; the runtime's idle threads don't count, nor do samples of a thread
     // that was waiting (a Main blocked on a task, a thread-pool worker with nothing to do)
     let app_threads: HashSet<i64> =
@@ -794,5 +932,78 @@ catch (JsonException) { Console.WriteLine("error"); }
         assert!(DotnetRun::parse(&s(&["app.dll"])).is_err());
         assert!(DotnetRun::parse(&s(&["test"])).unwrap_err().to_string().contains("testhost"));
         assert!(is_csharp("C:\\Program Files\\dotnet\\dotnet.exe") && !is_csharp("dotnet-trace"));
+    }
+
+    fn method(name: &str, params: &[&str], blockers: usize) -> Method {
+        serde_json::from_value(serde_json::json!({
+            "class": "Work", "owner": "Work", "name": name, "path": "Work.cs", "line": 1, "end_line": 1,
+            "params": params.iter().map(|t| serde_json::json!({"name": "p", "annotation": t})).collect::<Vec<_>>(),
+            "returns": "int", "blockers": vec!["b"; blockers], "warnings": [], "calls": [], "source": "",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn frames_list_parameter_types_that_sources_spell_differently() {
+        assert_eq!(frame_params("Work.Score()"), Vec::<&str>::new());
+        assert_eq!(frame_params("Work.Score(int32[])"), ["int32[]"]);
+        assert_eq!(
+            frame_params("Work.Score(class System.Collections.Generic.Dictionary`2<class System.String,int32>,int32)"),
+            ["class System.Collections.Generic.Dictionary`2<class System.String,int32>", "int32"]
+        );
+        let same = |source: &str, frame: &str| assert_eq!(canonical_type(source), canonical_type(frame), "{source}");
+        same("int", "int32");
+        same("System.Int32", "int32");
+        same("string", "class System.String");
+        same("string?", "class System.String");
+        same("string?[]", "class System.String[]");
+        same("int[][]", "int32[][]");
+        same("ulong", "unsigned int64");
+        same("byte", "unsigned int8");
+        same("char", "wchar");
+        same("double", "float64");
+        same("decimal", "value class System.Decimal");
+        same("int?", "value class System.Nullable`1<int32>");
+        same("Pt", "class Pt");
+        same("Color", "value class Color");
+        same("Geo.Shapes.Pt", "class Geo.Shapes.Pt");
+        same("List<int>", "class System.Collections.Generic.List`1<int32>");
+        same(
+            "Dictionary<string, List<double>>",
+            "class System.Collections.Generic.Dictionary`2<class System.String,class System.Collections.Generic.List`1<float64>>",
+        );
+        same("IEnumerable<string>", "class System.Collections.Generic.IEnumerable`1<class System.String>");
+        same("int", "int32&"); // a ref or out parameter: the annotation has no modifier
+        assert_ne!(canonical_type("int"), canonical_type("int?"));
+        assert_ne!(canonical_type("int[]"), canonical_type("string"));
+        assert_ne!(canonical_type("List<int>"), canonical_type("class System.Collections.Generic.List`1<float64>"));
+    }
+
+    /// Overloads share a class and a name: the frame's own parameter list says which one ran.
+    #[test]
+    fn a_frame_picks_its_overload() {
+        let methods = [
+            method("Score", &["string"], 0),
+            method("Score", &["int[]"], 0),
+            method("Score", &["Dictionary<string, int>", "int"], 0),
+            method("Score", &["List<int>"], 2),
+            method("Score", &["List<double>"], 1),
+        ];
+        let all: Vec<usize> = (0..methods.len()).collect();
+        let pick = |frame: &str| overload(&methods, &all, frame);
+        assert_eq!(pick("Work.Score(class System.String)"), Some(0));
+        assert_eq!(pick("Work.Score(int32[])"), Some(1));
+        assert_eq!(
+            pick("Work.Score(class System.Collections.Generic.Dictionary`2<class System.String,int32>,int32)"),
+            Some(2)
+        );
+        assert_eq!(pick("Work.Score(class System.Collections.Generic.List`1<float64>)"), Some(4));
+        // a lambda or state machine of one overload can't say which: the one that can be ported wins
+        assert_eq!(pick("Work+<>c.<Score>b__0_0(int32)"), Some(0));
+        assert_eq!(pick("Work+<Score>d__3.MoveNext()"), Some(0));
+        // a type the source spells another way: only the count is known, the rest is a guess among them
+        assert_eq!(pick("Work.Score(class Unknown)"), Some(0));
+        assert_eq!(overload(&methods, &[3], "Work.Score(int32)"), Some(3));
+        assert_eq!(overload(&methods, &[], "Work.Score(int32)"), None);
     }
 }

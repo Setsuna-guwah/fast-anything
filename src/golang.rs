@@ -10,7 +10,7 @@ use crate::state::{Ctx, Port, Verify};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,10 +123,20 @@ fn binary(ctx: &Ctx) -> PathBuf {
 fn build(ctx: &Ctx, go: &str, run: &GoRun, extra: &[PathBuf]) -> Result<PathBuf> {
     let bin = binary(ctx);
     fs::create_dir_all(bin.parent().context("bin")?)?;
-    let mut targets = run.targets.clone();
-    if run.files_mode() {
-        targets.extend(extra.iter().map(|p| p.to_string_lossy().into_owned()));
-    }
+    let targets: Vec<String> = if run.files_mode() {
+        // go build takes files from one folder and wants them spelled alike: every file absolute, and each once
+        // (the file a recording patches is one of the app's own)
+        let mut files: Vec<PathBuf> = run.targets.iter().map(|t| util::absolute(&ctx.root.join(t))).collect();
+        for p in extra {
+            let p = util::absolute(p);
+            if !files.contains(&p) {
+                files.push(p);
+            }
+        }
+        files.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    } else {
+        run.targets.clone()
+    };
     let out = output(
         Command::new(go).arg("build").args(&run.flags).arg("-o").arg(&bin).args(&targets).current_dir(&ctx.root),
         "go",
@@ -300,6 +310,19 @@ fn parse_top(text: &str) -> HashMap<String, (f64, f64)> {
     out
 }
 
+/// (folder, name) of every function a sampled function calls: those are listed too, as helpers that get
+/// ported with their caller. At most a thousand functions are sampled, so this is one pass over the module.
+fn called_by_sampled<'a>(
+    funcs: &'a [Func],
+    times: &HashMap<String, (f64, f64)>,
+) -> HashSet<(Option<&'a Path>, &'a str)> {
+    funcs
+        .iter()
+        .filter(|g| times.contains_key(&g.symbol))
+        .flat_map(|g| g.calls.iter().map(move |c| (g.path.parent(), c.as_str())))
+        .collect()
+}
+
 /// `duration`: end the app after that many seconds (servers and GUIs that run until closed).
 pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> Result<Profile> {
     let run = GoRun::parse(args)?;
@@ -335,12 +358,11 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     )?;
     ensure!(top.status.success(), "reading the profile failed:\n{}", tail(&combined(&top), 10));
     let times = parse_top(&String::from_utf8_lossy(&top.stdout));
+    let called = called_by_sampled(&funcs, &times);
     let mut functions: Vec<Hotspot> = Vec::new();
     for f in &funcs {
         let sampled = times.get(&f.symbol).copied();
-        let helper = funcs
-            .iter()
-            .any(|g| times.contains_key(&g.symbol) && g.path.parent() == f.path.parent() && g.calls.contains(&f.name));
+        let helper = called.contains(&(f.path.parent(), f.name.as_str()));
         if sampled.is_some() || helper {
             let (flat, cum) = sampled.unwrap_or_default();
             functions.push(hotspot(ctx, f, flat, cum));
@@ -495,7 +517,19 @@ pub const FLAVOR: Flavor = Flavor {
 };
 
 pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    native::scaffold(ctx, hs, helpers, port, &FLAVOR)
+    // helpers come from the function's own file, and a package spans files: add the ones next to it
+    let mut helpers = helpers.to_vec();
+    let dir = Path::new(&hs.file).parent();
+    for name in &hs.calls {
+        if helpers.iter().any(|h| &h.name == name) {
+            continue;
+        }
+        let beside = |h: &&Hotspot| {
+            h.name == *name && h.kind == "function" && h.file != hs.file && Path::new(&h.file).parent() == dir
+        };
+        helpers.extend(ctx.state.hotspots.iter().find(beside).cloned());
+    }
+    native::scaffold(ctx, hs, &helpers, port, &FLAVOR)
 }
 
 pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
@@ -526,6 +560,21 @@ fn hotspot_of<'a>(ctx: &'a Ctx, port: &Port) -> Result<&'a Hotspot> {
         .with_context(|| format!("{} isn't in the last scan: scan again", port.id))
 }
 
+/// The bridge's parameter list and the arguments it hands to the encoder. The bridge's body has locals (`in`,
+/// `out`, `err`, `reply`, `zero`) and uses packages (`json`, `errors`, `bytes`, `os`, `reflect`) that a
+/// parameter of the original with one of those names would hide or clash with, so its parameters are
+/// named by position instead.
+fn bridge_signature(hs: &Hotspot) -> (String, String) {
+    let params: Vec<String> = hs
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("faA{i} {}", p.annotation.as_deref().unwrap_or("any")))
+        .collect();
+    let args: Vec<String> = (0..hs.params.len()).map(|i| format!("faA{i}")).collect();
+    (params.join(", "), args.join(", "))
+}
+
 pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
     let hs = hotspot_of(ctx, port)?;
     let file = ctx.root.join(&port.file);
@@ -536,14 +585,13 @@ pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
     let s = suffix(port);
     let (_, lib) = port.lang.artifact(&port.ext);
     let lib = serde_json::to_string(&util::forward_slashes(&ctx.lib_dir().join(lib)))?;
-    let params: Vec<String> =
-        hs.params.iter().map(|p| format!("{} {}", p.name, p.annotation.as_deref().unwrap_or("any"))).collect();
+    let (params, args) = bridge_signature(hs);
     let fill = |t: &str| {
         t.replace("/*PKG*/", &pkg_name(ctx, hs).unwrap_or_else(|_| "main".into()))
             .replace("/*ID*/", &port.id)
             .replace("/*S*/", &s)
-            .replace("/*PARAMS*/", &params.join(", "))
-            .replace("/*ARGS*/", &arg_list(hs))
+            .replace("/*PARAMS*/", &params)
+            .replace("/*ARGS*/", &args)
             .replace("/*RET*/", &ret(hs))
             .replace("/*ERRORS*/", if ret_parts(hs).1 { "true" } else { "false" })
             .replace("/*LIB*/", &lib)
@@ -821,6 +869,285 @@ func main() {
             "[[{\"$float\":\"NaN\"},-0.5,{\"$float\":\"-Infinity\"}],{\"k\":{\"$float\":\"Infinity\"}}]\n\
              true 1.5 true +Inf -Inf 0\n"
         );
+    }
+
+    fn have_go() -> bool {
+        let found = Command::new("go").arg("version").output().is_ok_and(|o| o.status.success());
+        if !found {
+            eprintln!("no go on PATH, skipping");
+        }
+        found
+    }
+
+    fn function(path: &str, name: &str, calls: &[&str]) -> Func {
+        serde_json::from_value(serde_json::json!({
+            "symbol": format!("main.{name}"), "package": "main", "pkg_name": "main", "path": path, "name": name,
+            "line": 1, "end_line": 2, "params": [], "returns": null, "blockers": [], "warnings": [],
+            "calls": calls, "source": "",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn helpers_of_sampled_functions_are_found_in_one_pass() {
+        let mut funcs = vec![
+            function("a/main.go", "hot", &["help", "other"]),
+            function("a/util.go", "help", &[]),
+            function("b/util.go", "help", &[]),
+            function("a/util.go", "cold", &["hot"]),
+        ];
+        // a big module: none of these is sampled, so none adds to what is listed
+        funcs.extend((0..20_000).map(|i| function(&format!("c/f{}.go", i % 50), &format!("f{i}"), &["help"])));
+        let times = HashMap::from([("main.hot".to_string(), (0.1, 0.2))]);
+        let called = called_by_sampled(&funcs, &times);
+        let dir = |p: &'static str| Path::new(p).parent();
+        assert!(called.contains(&(dir("a/x.go"), "help")) && called.contains(&(dir("a/x.go"), "other")));
+        // not in another folder, and nothing calls a function that is only called by an unsampled one
+        assert!(!called.contains(&(dir("b/x.go"), "help")) && !called.contains(&(dir("a/x.go"), "hot")));
+        assert_eq!(called.len(), 2);
+    }
+
+    #[test]
+    fn describe_reads_a_whole_package_at_once() {
+        if !have_go() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-go-package-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        // the variables are declared in main.go and state.go, the functions that use them live elsewhere
+        let files = [
+            ("go.mod", "module demo\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"fmt\"\n\nvar seen = map[string]int{}\n\nfunc main() {\n\tfmt.Println(tally(\"a\"), next(2), total(3))\n}\n",
+            ),
+            (
+                "state.go",
+                "package main\n\nvar counter int\n\nvar _ = 0\n\ntype cfg struct{ n int }\n\nvar g cfg\nvar gp *int\nvar buf [8]byte\nvar list = []int{1, 2}\n",
+            ),
+            (
+                "tally.go",
+                "package main\n\nfunc tally(s string) int {\n\tn := len(s)\n\tseen[s]++\n\treturn n\n}\n\nfunc total(x int) int {\n\treturn helper(x) + 1\n}\n\nfunc helper(x int) int {\n\treturn x * 2\n}\n",
+            ),
+            (
+                "writes.go",
+                "package main\n\nfunc next(i int) int {\n\tcounter += i\n\treturn counter\n}\n\nfunc setf(x int) int {\n\tg.n = x\n\treturn x\n}\n\nfunc star(x int) int {\n\t*gp = x\n\treturn x\n}\n\nfunc del(s string) int {\n\tdelete(seen, s)\n\treturn 1\n}\n\nfunc cp(b []byte) int {\n\tcopy(buf[:], b)\n\treturn 1\n}\n\nfunc clr(x int) int {\n\tclear(list)\n\treturn x\n}\n\nfunc rng(xs []int) int {\n\tfor counter = range xs {\n\t}\n\treturn 0\n}\n\nfunc paren(x int) int {\n\t(counter) = x\n\treturn x\n}\n\nfunc slot(x int) int {\n\tlist[0] = x\n\treturn x\n}\n",
+            ),
+            (
+                "clean.go",
+                "package main\n\nfunc shadow(x int) int {\n\tcounter := x\n\tcounter++\n\treturn counter\n}\n\nfunc param(counter int, seen map[string]int, p *cfg) int {\n\tcounter++\n\tseen[\"a\"]++\n\tp.n = 3\n\treturn counter\n}\n\nfunc rangeLocal(xs []int) int {\n\tt := 0\n\tfor counter := range xs {\n\t\tcounter++\n\t\tt += counter\n\t}\n\treturn t\n}\n\nfunc closure(xs []int) int {\n\tf := func(counter int) int {\n\t\tcounter++\n\t\treturn counter\n\t}\n\treturn f(1)\n}\n\nfunc blank(x int) int {\n\t_ = x\n\treturn x\n}\n\nfunc read(s string) int {\n\treturn seen[s] + counter + g.n + list[0]\n}\n\nfunc skip(_ int, s string) int {\n\treturn len(s)\n}\n",
+            ),
+            // another package keeps its variables to itself (Leak doesn't compile: describe only parses)
+            (
+                "sub/sub.go",
+                "package sub\n\nvar hits int\n\nfunc Bump() int {\n\thits++\n\treturn hits\n}\n\nfunc Leak(x int) int {\n\tcounter++\n\treturn x\n}\n",
+            ),
+        ];
+        for (name, text) in files {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let ctx = Ctx::open(&dir).unwrap();
+        let funcs = describe(&ctx, "go");
+        let _ = fs::remove_dir_all(&dir);
+        let funcs = funcs.unwrap();
+        let find = |n: &str| funcs.iter().find(|f| f.name == n).unwrap();
+        let writes = |n: &str| find(n).blockers.iter().any(|b| b == "writes package-level variables");
+        for name in ["tally", "next", "setf", "star", "del", "cp", "clr", "rng", "paren", "slot", "Bump"] {
+            assert!(writes(name), "{name}: {:?}", find(name).blockers);
+        }
+        for name in ["total", "helper", "shadow", "param", "rangeLocal", "closure", "blank", "read", "skip", "Leak"] {
+            assert!(!writes(name), "{name}: {:?}", find(name).blockers);
+        }
+        // a helper in another file is still a helper
+        assert_eq!(find("total").calls, ["helper"]);
+        assert!(find("total").blockers.is_empty(), "{:?}", find("total").blockers);
+        // a blank parameter can't be passed on by name
+        assert!(find("skip").blockers.iter().any(|b| b == "has unnamed parameters"), "{:?}", find("skip").blockers);
+    }
+
+    #[test]
+    fn a_helper_in_another_file_goes_in_the_task() {
+        let dir = std::env::temp_dir().join(format!("fa-go-helper-task-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = Ctx::open(&dir).unwrap();
+        let hotspot = |name: &str, file: &str, calls: &[&str]| Hotspot {
+            id: format!("main.{name}"),
+            file: file.into(),
+            name: name.into(),
+            qualname: name.into(),
+            kind: "function".into(),
+            calls: calls.iter().map(|c| c.to_string()).collect(),
+            source: format!("func {name}(x int) int {{\n\treturn x\n}}"),
+            ..Hotspot::default()
+        };
+        let total = hotspot("total", "main.go", &["helper", "elsewhere"]);
+        ctx.state.hotspots =
+            vec![total.clone(), hotspot("helper", "util.go", &[]), hotspot("elsewhere", "sub/x.go", &[])];
+        let port = Port {
+            id: total.id.clone(),
+            file: "main.go".into(),
+            module: "main".into(),
+            func: "total".into(),
+            ext: "fa_main_total".into(),
+            crate_dir: ".fast/ports/main.total".into(),
+            recorded: 0,
+            calls_seen: 0,
+            verify: None,
+            enabled: false,
+            lang: backend::Lang::Go,
+            owner: None,
+            line: 1,
+            sources: vec![],
+        };
+        let task = scaffold(&ctx, &total, &[], &port);
+        let _ = fs::remove_dir_all(&dir);
+        let task = task.unwrap();
+        assert!(task.contains("func helper(x int) int {"), "{task}");
+        // only the package's own files count
+        assert!(
+            !task.contains("func elsewhere(x int) int {") && task.contains("`elsewhere`: read it in main.go"),
+            "{task}"
+        );
+    }
+
+    #[test]
+    fn go_run_files_builds_with_the_generated_files() {
+        if !have_go() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-go-files-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("go.mod"), "module demo\n\ngo 1.22\n").unwrap();
+        let lib = "package main\n\nfunc double(x int) int {\n\treturn 2 * x\n}\n";
+        let main = "package main\n\nimport \"fmt\"\n\nfunc triple(x int) int {\n\treturn 3 * x\n}\n\nfunc main() {\n\tt := 0\n\tfor i := 0; i < 7; i++ {\n\t\tt += double(i) + triple(i)\n\t}\n\tfmt.Println(t)\n}\n";
+        fs::write(dir.join("lib.go"), lib).unwrap();
+        fs::write(dir.join("main.go"), main).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let hs = |name: &str, line: u32, file: &str| Hotspot {
+            id: format!("main.{name}"),
+            file: file.into(),
+            line,
+            name: name.into(),
+            qualname: name.into(),
+            params: vec![Param { name: "x".into(), annotation: Some("int".into()), ..Param::default() }],
+            returns: Some("int".into()),
+            ..Hotspot::default()
+        };
+        // the recorded function is in one of the files the app was started with, and main.go is spelled ./main.go
+        let out = dir.join("rec.jsonl");
+        let both = ["run".into(), "./main.go".into(), "lib.go".into()];
+        let rec = record(&ctx, "go", &both, &hs("double", 3, "lib.go"), &out, 50);
+        let lines = fs::read_to_string(&out).unwrap_or_default();
+        // or in main.go itself, which the build gets patched in place
+        let out_main = dir.join("rec-main.jsonl");
+        let rec_main = record(&ctx, "go", &both, &hs("triple", 5, "main.go"), &out_main, 50);
+        let lines_main = fs::read_to_string(&out_main).unwrap_or_default();
+        let after = (fs::read_to_string(dir.join("lib.go")).unwrap(), fs::read_to_string(dir.join("main.go")).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rec.unwrap().calls, 7);
+        assert!(lines.contains("{\"args\":[3],\"result\":6}"), "{lines}");
+        assert_eq!(rec_main.unwrap().calls, 7);
+        assert!(lines_main.contains("{\"args\":[3],\"result\":9}"), "{lines_main}");
+        assert_eq!(after, (lib.to_string(), main.to_string()), "the app is left as it was");
+    }
+
+    #[test]
+    fn the_bridge_builds_whatever_the_parameters_are_called() {
+        if !have_go() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-go-bridge-names-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("go.mod"), "module demo\n\ngo 1.22\n").unwrap();
+        // parameters named like the bridge's locals (in, out, err, reply, zero) and the packages it imports
+        let names = ["in", "out", "bytes", "json", "errors", "os", "reflect", "reply", "zero", "err"];
+        let types = ["[]int", "int", "[]byte", "string", "int", "int", "int", "int", "int", "int"];
+        let sig: Vec<String> = names.iter().zip(types).map(|(n, t)| format!("{n} {t}")).collect();
+        let lib = format!(
+            "package main\n\nfunc sumSq({}) int {{\n\ts := out + errors + os + reflect + reply + zero + err + len(bytes) + len(json)\n\tfor _, x := range in {{\n\t\ts += x * x\n\t}}\n\treturn s\n}}\n",
+            sig.join(", ")
+        );
+        let main = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(sumSq([]int{1, 2, 3}, 1, []byte(\"ab\"), \"c\", 4, 5, 6, 7, 8, 9))\n}\n";
+        fs::write(dir.join("lib.go"), &lib).unwrap();
+        fs::write(dir.join("main.go"), main).unwrap();
+        let mut ctx = Ctx::open(&dir).unwrap();
+        ctx.state.command = vec!["go".into(), "run".into(), ".".into()];
+        let hs = Hotspot {
+            id: "main.sumSq".into(),
+            file: "lib.go".into(),
+            line: 3,
+            name: "sumSq".into(),
+            qualname: "sumSq".into(),
+            params: names
+                .iter()
+                .zip(types)
+                .map(|(n, t)| Param { name: n.to_string(), annotation: Some(t.into()), ..Param::default() })
+                .collect(),
+            returns: Some("int".into()),
+            ..Hotspot::default()
+        };
+        let port = Port {
+            id: hs.id.clone(),
+            file: hs.file.clone(),
+            module: "main".into(),
+            func: "sumSq".into(),
+            ext: "fa_main_sumsq".into(),
+            crate_dir: ".fast/ports/main.sumSq".into(),
+            recorded: 0,
+            calls_seen: 0,
+            verify: None,
+            enabled: false,
+            lang: backend::Lang::Go,
+            owner: None,
+            line: 3,
+            sources: vec![],
+        };
+        ctx.state.hotspots = vec![hs];
+        let enabled = enable(&ctx, &port);
+        // no library to load, so the Go version answers: what matters is that the app builds and still runs
+        let run = Command::new("go").args(["run", "."]).current_dir(&dir).env("CGO_ENABLED", "0").output().unwrap();
+        let disabled = disable(&ctx, &port);
+        let after = fs::read_to_string(dir.join("lib.go")).unwrap();
+        let left = bridge_files(&dir.join("lib.go"), &port).unwrap().iter().filter(|p| p.exists()).count();
+        let _ = fs::remove_dir_all(&dir);
+        enabled.unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "57");
+        disabled.unwrap();
+        assert_eq!((after, left), (lib, 0));
+    }
+
+    #[test]
+    fn float32_results_are_recorded_as_the_float64_they_widen_to() {
+        if !have_go() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-go-float32-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("go.mod"), "module demo\n\ngo 1.22\n").unwrap();
+        let lib = "package main\n\nfunc tenth(x float32) float32 {\n\treturn x / 10\n}\n";
+        let main = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar t float32\n\tfor i := 1; i < 4; i++ {\n\t\tt += tenth(float32(i))\n\t}\n\tfmt.Println(t)\n}\n";
+        fs::write(dir.join("lib.go"), lib).unwrap();
+        fs::write(dir.join("main.go"), main).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let hs = Hotspot {
+            id: "main.tenth".into(),
+            file: "lib.go".into(),
+            line: 3,
+            name: "tenth".into(),
+            qualname: "tenth".into(),
+            params: vec![Param { name: "x".into(), annotation: Some("float32".into()), ..Param::default() }],
+            returns: Some("float32".into()),
+            ..Hotspot::default()
+        };
+        let out = dir.join("rec.jsonl");
+        let rec = record(&ctx, "go", &["run".into(), ".".into()], &hs, &out, 50);
+        let lines = fs::read_to_string(&out).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        rec.unwrap();
+        // what a Rust port's f32 comes back as in the reply: exactly this number, not 0.1
+        assert!(lines.contains("{\"args\":[1.0],\"result\":0.10000000149011612}"), "{lines}");
+        assert!(lines.contains("{\"args\":[3.0],\"result\":0.30000001192092896}"), "{lines}");
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub struct Language {
 #[derive(Debug, Clone, Serialize)]
 pub struct Planned {
     pub name: &'static str,
-    /// "next", "considering" or "not planned".
+    /// "experimental", "next", "considering" or "not planned".
     pub status: &'static str,
     pub why: &'static str,
 }
@@ -30,7 +30,7 @@ pub struct Report {
 }
 
 /// Name, how it runs, how it reaches the port, and the doctor check for its runtime.
-const SUPPORTED: [(&str, &str, &str, &str); 12] = [
+const SUPPORTED: [(&str, &str, &str, &str); 14] = [
     ("Python 3.10+", "python app.py", "PyO3 extension module", "python"),
     ("JavaScript / TypeScript", "node app.ts  (22+; or bun, deno run -A)", "napi-rs addon", "node"),
     ("Ruby 3.3+", "ruby app.rb", "C entry point through Fiddle", "ruby"),
@@ -40,6 +40,8 @@ const SUPPORTED: [(&str, &str, &str, &str); 12] = [
     ("PHP 8.1+", "php app.php", "C entry point through the FFI extension", "php"),
     ("C", "clang -O2 main.c  (or gcc, icx)", "C entry point, typed", "clang"),
     ("C++", "clang++ -O2 main.cpp  (or g++, icpx)", "C entry point, typed", "clang"),
+    ("CUDA host", "nvcc -O2 -std=c++17 app.cu", "C entry point for deterministic host functions", "nvcc"),
+    ("Swift 6+", "swift run -c release PRODUCT  (or xcodebuild -scheme SCHEME)", "C entry point", "swift"),
     ("C# / .NET 8+", "dotnet run -c Release", "C entry point through P/Invoke", "dotnet"),
     ("R 4.0+", "Rscript app.R", "C entry point through .C()", "Rscript"),
     (
@@ -58,11 +60,7 @@ const ROADMAP: [(&str, &str, &str); 14] = [
         "considering",
         "dart:ffi can call the port; functions can't be swapped at run time, so it needs source rewriting like Kotlin's",
     ),
-    (
-        "Swift, Objective-C",
-        "considering",
-        "both call C directly; needs Swift Package Manager and Xcode build integration",
-    ),
+    ("Objective-C", "considering", "needs an Objective-C source and runtime adapter"),
     (
         "Scala, Groovy, Clojure",
         "considering",
@@ -90,10 +88,14 @@ const ROADMAP: [(&str, &str, &str); 14] = [
         "not planned",
         "shell functions work on processes and text streams and have no way to call into a library; PowerShell is supported",
     ),
-    ("CUDA", "not planned", "kernels run on the GPU; a Rust port would move the work to the CPU and make it slower"),
+    (
+        "Rust functions in CUDA kernels",
+        "experimental",
+        "cuda-device links explicit Rust device code; automated kernel porting needs a replay interface",
+    ),
     ("Assembly, COBOL", "not planned", "no profiler-and-recorder story that would give verified ports"),
     (
-        "CMake, Dockerfile, Swift Package Manager",
+        "CMake, Dockerfile",
         "not planned",
         "build systems have no functions to port; scan already runs apps through Maven, Gradle, dotnet and plain compiler commands",
     ),
@@ -146,8 +148,22 @@ mod tests {
         for (name, _, _, tool) in SUPPORTED {
             assert!(tools.iter().any(|t| t.name == tool), "{name} has no doctor check");
         }
-        for program in ["python", "node", "ruby", "java", "go", "php", "clang", "clang++", "dotnet", "Rscript", "pwsh"]
-        {
+        for program in [
+            "python",
+            "node",
+            "ruby",
+            "java",
+            "go",
+            "php",
+            "clang",
+            "clang++",
+            "dotnet",
+            "Rscript",
+            "pwsh",
+            "swift",
+            "xcodebuild",
+            "nvcc",
+        ] {
             let label = Lang::detect(program).unwrap().label();
             let label = if label == "JavaScript" { "JavaScript / TypeScript" } else { label };
             assert!(
@@ -155,7 +171,9 @@ mod tests {
                 "{label} isn't listed"
             );
         }
-        assert!(report.roadmap.iter().all(|p| ["next", "considering", "not planned"].contains(&p.status)));
+        assert!(
+            report.roadmap.iter().all(|p| ["experimental", "next", "considering", "not planned"].contains(&p.status))
+        );
         let json = serde_json::to_value(&report).unwrap();
         assert!(json["supported"][0]["installed"].is_boolean() && json["roadmap"][0]["why"].is_string());
     }

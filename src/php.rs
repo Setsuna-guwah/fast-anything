@@ -10,9 +10,9 @@ use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -53,23 +53,38 @@ fn entry(args: &[String]) -> Result<&str> {
     args.get(i).map(String::as_str).filter(|f| f.ends_with(".php")).context("run the app as  php app.php")
 }
 
-fn source_files(root: &Path, entry: &str) -> Vec<PathBuf> {
-    let start = root.join(entry).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+/// Folders that never hold the app's own code (or only generated and test code).
+const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "cache", "var", "storage", "tests"];
+
+fn php_files_under(start: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![start];
+    let mut stack = vec![start.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
-                if !name.starts_with('.') && !["vendor", "node_modules", "cache", "var"].contains(&name.as_str()) {
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push(p);
                 }
             } else if name.ends_with(".php") {
                 out.push(p);
             }
         }
+    }
+    out
+}
+
+/// The project's PHP files. An app started from bin/ or public/ requires code from src/ and lib/,
+/// so the whole project is read, not just the entry script's own folder. An entry outside the
+/// project, or inside a skipped folder, still has its own folder read.
+fn source_files(root: &Path, entry: &str) -> Vec<PathBuf> {
+    let folder = root.join(entry).parent().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+    let inside = folder.starts_with(root) && !folder.components().any(|c| c == Component::ParentDir);
+    let mut out = php_files_under(if inside { root } else { &folder });
+    if !out.iter().any(|f| f.parent() == Some(folder.as_path())) {
+        out.extend(php_files_under(&folder));
     }
     out
 }
@@ -214,12 +229,18 @@ pub fn profile(ctx: &Ctx, php: &str, args: &[String], duration: Option<f64>) -> 
     let result: Value = serde_json::from_str(&fs::read_to_string(&out).context("the profiler wrote nothing")?)?;
     let wall = result["wall"].as_f64().unwrap_or(0.0);
     let stats = result["stats"].as_object().cloned().unwrap_or_default();
-    let stat = |i: usize| stats.get(&i.to_string()).and_then(Value::as_array).cloned();
+    let measured: Vec<Option<&Vec<Value>>> =
+        (0..funcs.len()).map(|i| stats.get(&i.to_string()).and_then(Value::as_array)).collect();
+    // functions that never ran but are called by one in their file that did: ported together with it
+    let helpers: HashSet<(&Path, &str)> = funcs
+        .iter()
+        .zip(&measured)
+        .filter(|(_, s)| s.is_some())
+        .flat_map(|(g, _)| g.calls.iter().map(move |c| (g.path.as_path(), c.as_str())))
+        .collect();
     let mut functions = Vec::new();
-    for (i, f) in funcs.iter().enumerate() {
-        let helper =
-            funcs.iter().enumerate().any(|(j, g)| stat(j).is_some() && g.path == f.path && g.calls.contains(&f.name));
-        match stat(i) {
+    for (f, stat) in funcs.iter().zip(&measured) {
+        match stat {
             Some(s) => functions.push(hotspot(
                 ctx,
                 f,
@@ -227,7 +248,9 @@ pub fn profile(ctx: &Ctx, php: &str, args: &[String], duration: Option<f64>) -> 
                 s[1].as_f64().unwrap_or(0.0),
                 s[2].as_f64().unwrap_or(0.0),
             )),
-            None if helper => functions.push(hotspot(ctx, f, 0, 0.0, 0.0)),
+            None if helpers.contains(&(f.path.as_path(), f.name.as_str())) => {
+                functions.push(hotspot(ctx, f, 0, 0.0, 0.0));
+            }
             None => {}
         }
     }
@@ -659,5 +682,61 @@ mod tests {
         assert_eq!(after_lib.last(), Some(&b'\n'));
         assert!(after_lib.contains(&0xe9), "Latin-1 byte restored");
         assert!(after_app.starts_with(b"<?php"));
+    }
+
+    #[test]
+    fn source_files_cover_the_project_not_just_the_entry_folder() {
+        let dir = std::env::temp_dir().join(format!("fa-php-files-test-{}", std::process::id()));
+        for sub in ["bin", "src/deep", "vendor/pkg", "tests", ".git", "var/cache", "other"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for f in ["bin/app.php", "src/lib.php", "src/deep/more.php", "vendor/pkg/dep.php", "tests/LibTest.php"] {
+            fs::write(dir.join(f), "<?php\n").unwrap();
+        }
+        for f in [".git/hook.php", "var/cache/c.php", "other/run.php", "src/notes.txt"] {
+            fs::write(dir.join(f), "<?php\n").unwrap();
+        }
+        let names = |files: Vec<PathBuf>| {
+            let mut v: Vec<String> =
+                files.iter().map(|f| util::forward_slashes(f.strip_prefix(&dir).unwrap())).collect();
+            v.sort();
+            v
+        };
+        let from_bin = names(source_files(&dir, "bin/app.php"));
+        // an entry in a skipped folder still reads its own folder
+        let from_tests = names(source_files(&dir, "tests/LibTest.php"));
+        // an entry outside the project reads its own folder only
+        let outside = source_files(&dir.join("other"), "../bin/app.php");
+        let outside_names = names(outside.clone());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(from_bin, ["bin/app.php", "other/run.php", "src/deep/more.php", "src/lib.php"]);
+        assert!(from_tests.contains(&"tests/LibTest.php".to_string()), "{from_tests:?}");
+        assert!(from_tests.contains(&"src/lib.php".to_string()), "{from_tests:?}");
+        assert_eq!(outside_names, ["other/../bin/app.php"], "{outside:?}");
+    }
+
+    #[test]
+    fn scan_sees_code_the_entry_requires_from_another_folder() {
+        if !Command::new("php").arg("-v").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no php on PATH, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-php-bin-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let app = "<?php\nrequire __DIR__ . '/../src/lib.php';\n$t = 0;\nfor ($i = 0; $i < 20000; $i++) $t += twice($i);\necho $t, \"\\n\";\n";
+        let lib = "<?php\nfunction twice(int $x): int\n{\n    return scale($x) * 2;\n}\nfunction scale(int $x): int\n{\n    return $x + 1;\n}\nfunction never(int $x): int\n{\n    return $x;\n}\n";
+        fs::write(dir.join("bin/app.php"), app).unwrap();
+        fs::write(dir.join("src/lib.php"), lib).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let p = profile(&ctx, "php", &["bin/app.php".into()], None);
+        let after = fs::read_to_string(dir.join("src/lib.php")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        let twice = p.functions.iter().find(|f| f.name == "twice").expect("twice is in src/, not bin/");
+        assert_eq!((twice.file.as_str(), twice.ncalls), ("src/lib.php", 20000));
+        assert!(p.functions.iter().any(|f| f.name == "scale" && f.ncalls == 20000), "{:?}", p.functions);
+        assert!(!p.functions.iter().any(|f| f.name == "never"), "never ran, and nothing that ran calls it");
+        assert_eq!(after, lib);
     }
 }

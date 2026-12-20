@@ -14,11 +14,12 @@ FONT = os.environ.get("FA_FONT", "C:/Windows/Fonts/consola.ttf")
 BOLD = os.environ.get("FA_FONT_BOLD", "C:/Windows/Fonts/consolab.ttf")
 SYMBOL = os.environ.get("FA_SYMBOL_FONT", "C:/Windows/Fonts/seguisym.ttf")
 SIZE, LINE, PAD, BAR = 17, 24, 22, 34
+# The brand's ink, cream and orange (see scripts/logo.py), plus green and red for pass and fail.
 COLORS = {
-    "": (201, 209, 217), "o": (255, 135, 0), "g": (63, 185, 80), "r": (248, 81, 73),
-    "d": (125, 133, 144), "b": (240, 246, 252), "y": (210, 153, 34), "p": (63, 185, 80),
+    "": (214, 210, 200), "o": (255, 106, 43), "g": (88, 196, 104), "r": (240, 84, 74),
+    "d": (128, 124, 115), "b": (243, 240, 231), "y": (224, 168, 56), "p": (255, 106, 43),
 }
-BG, CHROME = (13, 17, 23), (22, 27, 34)
+BG, CHROME = (18, 18, 18), (28, 28, 28)
 SYMBOLS = set("⚡▸✓✗→·●○↳")
 BLOCKS = {"█": 1.0, "▉": 7 / 8, "▊": 6 / 8, "▋": 5 / 8, "▌": 4 / 8, "▍": 3 / 8, "▎": 2 / 8, "▏": 1 / 8}
 
@@ -45,8 +46,8 @@ def render(lines, width, height, cursor=False):
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
     d.rectangle([0, 0, width, BAR], fill=CHROME)
-    for i, c in enumerate([(255, 95, 86), (255, 189, 46), (39, 201, 63)]):
-        d.ellipse([16 + i * 22, 11, 28 + i * 22, 23], fill=c)
+    for i, c in enumerate([COLORS["b"], COLORS["b"], COLORS["o"]]):  # the mark's three bars
+        d.polygon([(19 + i * 20, 11), (31 + i * 20, 11), (28 + i * 20, 23), (16 + i * 20, 23)], fill=c)
     d.text((width / 2, BAR / 2), "fast-anything", font=font, fill=COLORS["d"], anchor="mm")
     y = BAR + PAD - 4
     last_x = PAD

@@ -2,11 +2,11 @@ name: release
 
 on:
   push:
+    branches: ["release/**"]
     tags: ["v*"]
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build:
@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: package
         run: |
           name=fast-anything-${{ matrix.target }}
@@ -44,9 +44,38 @@ jobs:
           name: bin-${{ matrix.target }}
           path: bin/
 
-  github:
-    needs: build
+  verify-tag:
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: the tag matches the version files and CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bad=0
+          check() {
+            if [ "$2" != "$version" ]; then
+              echo "::error::$1 says '$2' but the tag is $GITHUB_REF_NAME"
+              bad=1
+            fi
+          }
+          check Cargo.toml "$(cargo metadata --no-deps --format-version 1 --locked | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).packages.find((p) => p.name === "fast-anything").version')"
+          for f in npm/fast-anything/package.json .claude-plugin/plugin.json .codex-plugin/plugin.json; do
+            check "$f" "$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$f")"
+          done
+          if ! tr -d '\r' < CHANGELOG.md | grep -qxF "## $version"; then
+            echo "::error::CHANGELOG.md has no '## $version' heading"
+            bad=1
+          fi
+          exit $bad
+
+  github:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, verify-tag]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -56,15 +85,20 @@ jobs:
       - name: notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
+          tr -d '\r' < CHANGELOG.md | awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' > notes.md
+          test -s notes.md || { echo "::error::CHANGELOG.md has no notes under '## $version'"; exit 1; }
       - uses: softprops/action-gh-release@v3
         with:
           body_path: notes.md
           files: fast-anything-*
 
   npm:
-    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, verify-tag]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
@@ -82,7 +116,8 @@ jobs:
         run: node npm/publish.mjs "${GITHUB_REF_NAME#v}" dist --stage
 
   crates:
-    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, verify-tag]
     runs-on: ubuntu-latest
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -90,4 +125,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - if: env.CARGO_REGISTRY_TOKEN != ''
-        run: cargo publish
+        run: cargo publish --locked

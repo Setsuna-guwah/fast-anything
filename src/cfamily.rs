@@ -44,7 +44,9 @@ fn base_name(program: &str) -> String {
 
 pub fn detect(program: &str) -> Option<Lang> {
     let b = base_name(program);
-    if CPP_COMPILERS.contains(&b.as_str()) {
+    if b == "nvcc" {
+        Some(Lang::Cuda)
+    } else if CPP_COMPILERS.contains(&b.as_str()) {
         Some(Lang::Cpp)
     } else if C_COMPILERS.contains(&b.as_str()) {
         Some(Lang::C)
@@ -55,7 +57,7 @@ pub fn detect(program: &str) -> Option<Lang> {
 
 /// A C compiler given C++ sources still builds C++.
 pub fn refine(lang: Lang, args: &[String]) -> Lang {
-    if lang == Lang::C && Build::parse(args).is_ok_and(|b| b.sources.iter().any(|s| is_cpp_file(s))) {
+    if lang == Lang::C && Build::parse(args, lang).is_ok_and(|b| b.sources.iter().any(|s| is_cpp_file(s))) {
         Lang::Cpp
     } else {
         lang
@@ -64,6 +66,10 @@ pub fn refine(lang: Lang, args: &[String]) -> Lang {
 
 fn is_cpp_file(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|e| CPP_EXT.contains(&e.to_string_lossy().as_ref()))
+}
+
+fn cpp_backend(lang: Lang) -> bool {
+    matches!(lang, Lang::Cpp | Lang::Cuda)
 }
 
 pub fn resolve(program: &str, root: &Path) -> Result<String> {
@@ -75,42 +81,100 @@ pub fn resolve(program: &str, root: &Path) -> Result<String> {
 
 /// compiler [flags] sources... [-o out] [-- app args]
 struct Build {
-    flags: Vec<String>,
+    compile: Vec<String>,
     sources: Vec<String>,
     args: Vec<String>,
 }
 
 impl Build {
-    fn parse(args: &[String]) -> Result<Build> {
+    fn parse(args: &[String], lang: Lang) -> Result<Build> {
         let (compile, app) = match args.iter().position(|a| a == "--") {
             Some(i) => (&args[..i], args[i + 1..].to_vec()),
             None => (args, Vec::new()),
         };
-        let (mut flags, mut sources) = (Vec::new(), Vec::new());
+        let (mut ordered, mut sources) = (Vec::new(), Vec::new());
+        const CUDA_VALUE_FLAGS: &[&str] = &[
+            "--arch",
+            "--compiler-bindir",
+            "--gpu-architecture",
+            "--gpu-code",
+            "--generate-code",
+            "--include-path",
+            "--library",
+            "--library-path",
+            "--linker-options",
+            "--options-file",
+            "--pre-include",
+            "--std",
+            "-arch",
+            "-ccbin",
+            "-code",
+            "-gencode",
+            "-optf",
+            "-Xcompiler",
+            "-Xlinker",
+            "-Xnvlink",
+            "-Xptxas",
+        ];
         let mut i = 0;
         while i < compile.len() {
             let a = &compile[i];
-            if a == "-o" {
+            if a == "-o" || (lang == Lang::Cuda && a == "--output-file") {
+                ensure!(i + 1 < compile.len(), "{a} needs a path");
                 i += 2;
                 continue;
             }
+            if lang == Lang::Cuda && (a.starts_with("--output-file=") || a.starts_with("-o=")) {
+                i += 1;
+                continue;
+            }
             let ext = Path::new(a).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-            if !a.starts_with('-') && (C_EXT.contains(&ext.as_str()) || CPP_EXT.contains(&ext.as_str())) {
+            ordered.push(a.clone());
+            if !a.starts_with('-')
+                && (C_EXT.contains(&ext.as_str())
+                    || CPP_EXT.contains(&ext.as_str())
+                    || (lang == Lang::Cuda && ext == "cu"))
+            {
                 sources.push(a.clone());
-            } else {
-                flags.push(a.clone());
-                if VALUE_FLAGS.contains(&a.as_str()) && i + 1 < compile.len() {
-                    flags.push(compile[i + 1].clone());
-                    i += 1;
-                }
+            } else if VALUE_FLAGS.contains(&a.as_str())
+                || (lang == Lang::Cuda && CUDA_VALUE_FLAGS.contains(&a.as_str()))
+            {
+                ensure!(i + 1 < compile.len(), "{a} needs an argument");
+                ordered.push(compile[i + 1].clone());
+                i += 1;
             }
             i += 1;
         }
         ensure!(
             !sources.is_empty(),
-            "give the sources to compile:  fast-anything scan -- clang -O2 main.c fuzzy.c  (app arguments after a second --)"
+            "give the sources to compile:  fast-anything scan -- {}  (app arguments after a second --)",
+            if lang == Lang::Cuda { "nvcc -O2 main.cu" } else { "clang -O2 main.c fuzzy.c" }
         );
-        Ok(Build { flags, sources, args: app })
+        if lang == Lang::Cuda {
+            ensure!(
+                !ordered.iter().any(|a| matches!(
+                    a.as_str(),
+                    "-c" | "--compile"
+                        | "-dc"
+                        | "--device-c"
+                        | "-ptx"
+                        | "--ptx"
+                        | "-cubin"
+                        | "--cubin"
+                        | "--fatbin"
+                        | "-fatbin"
+                        | "-lib"
+                        | "--lib"
+                        | "--device-link"
+                        | "-dlink"
+                        | "--dryrun"
+                        | "-E"
+                        | "--preprocess"
+                )),
+                "give the nvcc command that links a runnable CUDA app"
+            );
+        }
+        Ok(Build { compile: ordered, sources, args: app })
     }
 }
 
@@ -137,9 +201,9 @@ fn compile(ctx: &Ctx, cc: &str, b: &Build, extra: &[PathBuf], include: Option<&P
     let bin = binary(ctx);
     fs::create_dir_all(bin.parent().context("bin")?)?;
     let mut cmd = Command::new(cc);
-    cmd.args(&b.flags).args(&b.sources).args(extra).current_dir(&ctx.root).arg("-o").arg(&bin);
+    cmd.args(&b.compile).args(extra).current_dir(&ctx.root).arg("-o").arg(&bin);
     if let Some(h) = include {
-        cmd.arg("-include").arg(h);
+        cmd.arg(if detect(cc) == Some(Lang::Cuda) { "--pre-include" } else { "-include" }).arg(h);
     }
     let out = output(&mut cmd, cc)?;
     ensure!(out.status.success(), "building the app failed:\n{}", errors_first(&combined(&out)));
@@ -191,12 +255,25 @@ fn run_for(
 }
 
 pub fn bench_command(ctx: &Ctx, cc: &str) -> Result<(String, Vec<String>)> {
-    let b = Build::parse(&ctx.state.command[1..])?;
+    let b = Build::parse(&ctx.state.command[1..], ctx.state.lang)?;
     let bin = compile(ctx, cc, &b, &[], None)?;
     Ok((bin.to_string_lossy().into_owned(), b.args))
 }
 
 // ------------------------------------------------------------------ reading the source
+
+/// A source file's text. The patches work on offsets into one text, so it has to be UTF-8: a file
+/// saved in cp1252 or Latin-1 (accented letters in a comment, say) is told so, not just that its
+/// stream wasn't valid.
+fn read_source(path: &Path, shown: &str) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("reading {shown}"))?;
+    String::from_utf8(bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "{shown} isn't UTF-8 (byte {} isn't): save the file as UTF-8, then run this again",
+            e.utf8_error().valid_up_to() + 1
+        )
+    })
+}
 
 /// The source with comments, string and character literals and preprocessor lines blanked out
 /// (same length, newlines kept), so braces and parentheses can be counted.
@@ -212,11 +289,17 @@ fn blank(src: &str) -> String {
             }
         }
     };
+    // a UTF-8 byte order mark (Windows editors write one) isn't code: it would hide the # of a first-line directive
+    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        wipe(&mut out, 0, 3);
+        i = 3;
+    }
     while i < b.len() {
         let c = b[i];
         if line_start && c == b'#' {
             let start = i;
-            while i < b.len() && !(b[i] == b'\n' && b[i - 1] != b'\\') {
+            // a directive goes on after a backslash at the end of its line, also in a CRLF file (i > start + 1 after a \r)
+            while i < b.len() && !(b[i] == b'\n' && b[i - 1] != b'\\' && !(b[i - 1] == b'\r' && b[i - 2] == b'\\')) {
                 i += 1;
             }
             wipe(&mut out, start, i);
@@ -274,6 +357,9 @@ const SPECIFIERS: &[&str] = &[
     "friend",
     "__inline",
     "__forceinline",
+    "__host__",
+    "__device__",
+    "__global__",
     "register",
 ];
 const KEYWORDS: &[&str] = &[
@@ -322,6 +408,9 @@ struct CFunc {
     class: Option<String>,
     is_static: bool,
     template: bool,
+    device: bool,
+    constant: bool,
+    decl_start: usize,
     body_open: usize,
     body_close: usize,
     params: Vec<Param>,
@@ -330,7 +419,8 @@ struct CFunc {
 
 #[derive(Debug)]
 enum Scope {
-    Namespace(String),
+    /// `namespace a::b {` is two names; `namespace {` is one empty name.
+    Namespace(Vec<String>),
     Transparent,
     Class(String),
     Body(usize),
@@ -386,6 +476,15 @@ fn squash(s: &str) -> String {
         .replace(", ", ",")
 }
 
+/// Where the name at the end of `s` starts, after the last char that can't be in one (`also`: more
+/// chars that can). That char may be wider than a byte: compilers take a no-break space as whitespace.
+fn ident_start(s: &str, also: &[char]) -> usize {
+    s.char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || also.contains(&c)))
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 fn parse_params(list: &str) -> Vec<Param> {
     let list = list.trim();
     if list.is_empty() || list == "void" {
@@ -401,11 +500,18 @@ fn parse_params(list: &str) -> Vec<Param> {
                 Some(d) => (d.trim_end(), true),
                 None => (decl, false),
             };
-            let name_start = decl.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| i + 1).unwrap_or(0);
+            let name_start = ident_start(decl, &[]);
             let (ty, name) = (decl[..name_start].trim(), &decl[name_start..]);
             let (ty, name) = if ty.is_empty() || ty.ends_with("::") { (decl, "") } else { (ty, name) };
             let ty = if array { format!("{}*", ty.trim()) } else { ty.to_string() };
-            Param { name: name.to_string(), annotation: Some(squash(&ty)), default, kwonly: false, splat: false }
+            Param {
+                name: name.to_string(),
+                annotation: Some(squash(&ty)),
+                default,
+                kwonly: false,
+                splat: false,
+                kwsplat: false,
+            }
         })
         .collect()
 }
@@ -426,10 +532,19 @@ fn parse(src: &str) -> Vec<CFunc> {
                     stack.push(Scope::Other);
                     continue;
                 }
-                let head = text[stmt..i].trim();
+                let raw_head = &text[stmt..i];
+                let head = raw_head.trim_start();
+                let decl_start = stmt + (raw_head.len() - head.len());
+                let head = head.trim_end();
                 let w: Vec<&str> = words(head).collect();
-                let scope = if w.first() == Some(&"namespace") {
-                    Scope::Namespace(w.get(1).map(|s| s.to_string()).unwrap_or_default())
+                let namespace =
+                    w.iter().position(|x| *x == "namespace").filter(|&k| w[..k].iter().all(|x| *x == "inline"));
+                let scope = if let Some(k) = namespace {
+                    let mut names: Vec<String> = w[k + 1..].iter().map(|s| s.to_string()).collect();
+                    if names.is_empty() {
+                        names.push(String::new());
+                    }
+                    Scope::Namespace(names)
                 } else if w == ["extern"] {
                     Scope::Transparent
                 } else if let Some(k) = w
@@ -442,7 +557,7 @@ fn parse(src: &str) -> Vec<CFunc> {
                     } else {
                         Scope::Class(w.get(k + 1).map(|s| s.to_string()).unwrap_or_default())
                     }
-                } else if let Some(f) = function_head(head, i, &stack) {
+                } else if let Some(f) = function_head(head, decl_start, i, &stack) {
                     found.push(f);
                     Scope::Body(found.len() - 1)
                 } else {
@@ -473,7 +588,7 @@ fn parse(src: &str) -> Vec<CFunc> {
     found
 }
 
-fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
+fn function_head(head: &str, decl_start: usize, brace: usize, stack: &[Scope]) -> Option<CFunc> {
     let hb = head.as_bytes();
     let close = head.rfind(')')?;
     let after = &head[close + 1..];
@@ -485,8 +600,7 @@ fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
     }
     let open = match_back(hb, close, b'(', b')')?;
     let before = head[..open].trim_end();
-    let name_start =
-        before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '~')).map(|i| i + 1).unwrap_or(0);
+    let name_start = ident_start(before, &[':', '~']);
     let name = &before[name_start..];
     let prefix = before[..name_start].trim();
     if name.is_empty()
@@ -499,13 +613,17 @@ fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
     }
     let template = prefix.starts_with("template");
     let is_static = words(prefix).any(|w| w == "static");
-    let mut ret = prefix.to_string();
+    let mut ret = drop_linkage(prefix);
     if template && let Some(gt) = ret.find('>') {
         ret = ret[gt + 1..].to_string();
     }
     let ret = squash(&words_except(&ret, SPECIFIERS));
-    let namespaces =
-        stack.iter().filter_map(|s| if let Scope::Namespace(n) = s { Some(n.clone()) } else { None }).collect();
+    let namespaces = stack
+        .iter()
+        .filter_map(|s| if let Scope::Namespace(n) = s { Some(n) } else { None })
+        .flatten()
+        .cloned()
+        .collect();
     let class = stack.iter().rev().find_map(|s| if let Scope::Class(n) = s { Some(n.clone()) } else { None });
     Some(CFunc {
         name: name.to_string(),
@@ -513,11 +631,36 @@ fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
         class,
         is_static,
         template,
+        device: words(prefix).any(|word| matches!(word, "__device__" | "__global__")),
+        constant: words(prefix).any(|word| matches!(word, "constexpr" | "consteval")),
+        decl_start,
         body_open: brace,
         body_close: 0,
         params: parse_params(&head[open + 1..close]),
         ret,
     })
+}
+
+/// `extern "C"` without the word and the literal, which blank() leaves as quotes around spaces.
+fn drop_linkage(prefix: &str) -> String {
+    let (mut out, mut rest) = (String::new(), prefix);
+    while let Some(at) = rest.find("extern") {
+        let (before, tail) = (&rest[..at], &rest[at + "extern".len()..]);
+        out.push_str(before);
+        match tail
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|t| t.split_once('"'))
+            .filter(|(text, _)| text.trim().is_empty())
+        {
+            Some((_, after)) => rest = after,
+            None => {
+                out.push_str("extern");
+                rest = tail;
+            }
+        }
+    }
+    out + rest
 }
 
 /// Removes whole words (specifiers, attributes) from a declaration, keeping everything else.
@@ -579,6 +722,10 @@ enum Scalar {
     Bool,
 }
 
+/// The Rust types of C `long` and `unsigned long`: 32 bits on Windows (LLP64, also with mingw),
+/// 64 bits on Linux and macOS. The recorded values and the typed bridge are 64 bits either way.
+const LONG: (&str, &str) = if cfg!(windows) { ("i32", "u32") } else { ("i64", "u64") };
+
 fn scalar(t: &str) -> Option<Scalar> {
     let t = squash(t).replace("const ", "").replace("std::", "");
     let t = t.trim();
@@ -590,16 +737,10 @@ fn scalar(t: &str) -> Option<Scalar> {
         "unsigned short" | "unsigned short int" | "uint16_t" => int(false, "u16"),
         "int" | "signed" | "signed int" | "int32_t" => int(true, "i32"),
         "unsigned" | "unsigned int" | "uint32_t" => int(false, "u32"),
-        "long" | "long int" | "long long" | "long long int" | "int64_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" => {
-            int(true, "i64")
-        }
-        "unsigned long"
-        | "unsigned long int"
-        | "unsigned long long"
-        | "unsigned long long int"
-        | "uint64_t"
-        | "size_t"
-        | "uintptr_t" => int(false, "u64"),
+        "long" | "long int" => int(true, LONG.0),
+        "long long" | "long long int" | "int64_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" => int(true, "i64"),
+        "unsigned long" | "unsigned long int" => int(false, LONG.1),
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "size_t" | "uintptr_t" => int(false, "u64"),
         "float" => Some(Scalar::Float("f32")),
         "double" | "long double" => Some(Scalar::Float("f64")),
         "bool" | "_Bool" => Some(Scalar::Bool),
@@ -752,7 +893,7 @@ fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, 
                 i += 1;
             }
             let w = &body[start..i];
-            let member = start >= 1 && (b[start - 1] == b'.' || (start >= 2 && &body[start - 2..start] == "->"));
+            let member = start >= 1 && (b[start - 1] == b'.' || (start >= 2 && b[start - 2..start] == *b"->"));
             let mut j = i;
             while j < b.len() && b[j] == b' ' {
                 j += 1;
@@ -809,24 +950,96 @@ fn line_of(src: &str, offset: usize) -> u32 {
     src[..offset.min(src.len())].bytes().filter(|&c| c == b'\n').count() as u32 + 1
 }
 
+/// Device functions and code that can reach the CUDA runtime stay in the original binary.
+fn cuda_unsafe_call(body: &str, funcs: &[CFunc]) -> bool {
+    if body.contains("<<<") {
+        return true;
+    }
+    let mut remaining = body;
+    while let Some(start) = remaining.find(|c: char| c.is_alphabetic() || c == '_') {
+        remaining = &remaining[start..];
+        let end = remaining.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(remaining.len());
+        let name = &remaining[..end];
+        remaining = &remaining[end..];
+        if remaining.trim_start().starts_with('(')
+            && !KEYWORDS.contains(&name)
+            && !matches!(name, "static_cast" | "int" | "long" | "float" | "double" | "bool")
+            && !funcs.iter().any(|f| f.name == name && !f.device)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cuda_external_state(function: &CFunc, body: &str, funcs: &[CFunc]) -> bool {
+    const TYPES: &[&str] = &[
+        "auto", "bool", "char", "double", "float", "int", "long", "short", "size_t", "int8_t", "int16_t", "int32_t",
+        "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    ];
+    const TOKENS: &[&str] = &[
+        "std",
+        "const",
+        "volatile",
+        "unsigned",
+        "signed",
+        "break",
+        "continue",
+        "case",
+        "default",
+        "true",
+        "false",
+        "nullptr",
+        "static_cast",
+        "const_cast",
+        "reinterpret_cast",
+        "nullptr_t",
+    ];
+    let tokens: Vec<_> = words(body).collect();
+    let mut locals: Vec<_> = function.params.iter().map(|p| p.name.as_str()).collect();
+    let start = body.as_ptr() as usize;
+    for pair in tokens.windows(2) {
+        let [kind, name] = pair else { continue };
+        let end = kind.as_ptr() as usize - start + kind.len();
+        let next = name.as_ptr() as usize - start;
+        if TYPES.contains(kind) && body[end..next].chars().all(char::is_whitespace) {
+            locals.push(name);
+        }
+    }
+    tokens.into_iter().any(|token| {
+        token.starts_with(|c: char| !c.is_ascii_digit())
+            && !TYPES.contains(&token)
+            && !TOKENS.contains(&token)
+            && !KEYWORDS.contains(&token)
+            && !locals.contains(&token)
+            && !funcs.iter().any(|f| f.name == token && !f.device)
+    })
+}
+
 fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
     let mut out = Vec::new();
     for s in &b.sources {
         let path = util::absolute(&ctx.root.join(s));
-        let src = fs::read_to_string(&path).with_context(|| format!("reading {s}"))?;
-        let cpp = lang == Lang::Cpp || is_cpp_file(s);
+        let src = read_source(&path, s)?;
+        let cpp = cpp_backend(lang) || is_cpp_file(s);
         let funcs = parse(&src);
         let text = blank(&src);
         let file = util::forward_slashes(path.strip_prefix(&ctx.root).unwrap_or(&path));
         let module = file.rsplit_once('.').map(|(m, _)| m).unwrap_or(&file).replace('/', ".");
         for f in &funcs {
             let body = &text[f.body_open + 1..f.body_close];
-            let (blockers, warnings, calls) = blockers(f, body, cpp, &funcs);
-            // the declaration starts at the line of its return type
-            let decl_start = src[..f.body_open]
-                .rfind(&f.ret.split_whitespace().next().unwrap_or(&f.name).to_string())
-                .unwrap_or(f.body_open);
-            let line = line_of(&src, decl_start.min(f.body_open));
+            let (mut blockers, warnings, calls) = blockers(f, body, cpp, &funcs);
+            if f.constant {
+                blockers.push("requires compile-time evaluation".into());
+            }
+            if lang == Lang::Cuda {
+                if f.device || cuda_unsafe_call(body, &funcs) {
+                    blockers.push("CUDA execution or an unverified external call".into());
+                } else if cuda_external_state(f, body, &funcs) {
+                    blockers.push("uses state outside the CUDA host function's arguments and locals".into());
+                }
+            }
+            let line = line_of(&src, f.decl_start);
             let mut qual: Vec<String> = f.namespaces.iter().filter(|n| !n.is_empty()).cloned().collect();
             qual.extend(f.class.clone());
             qual.push(f.name.clone());
@@ -843,9 +1056,7 @@ fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
                 warnings,
                 params: f.params.clone(),
                 returns: Some(f.ret.clone()),
-                source: src[src[..f.body_open].rfind(['\n', ';', '}']).map(|i| i + 1).unwrap_or(0)..=f.body_close]
-                    .trim()
-                    .replace('\r', ""),
+                source: src[f.decl_start..=f.body_close].trim().replace('\r', ""),
                 calls,
                 owner: f.class.clone(),
                 ..Hotspot::default()
@@ -867,24 +1078,26 @@ fn insert_at(text: &str, mut at: Vec<(usize, String)>) -> String {
 
 /// The build with one runtime source added, written in the language the compiler builds.
 fn runtime_source(dir: &Path, name: &str, text: &str, lang: Lang) -> Result<PathBuf> {
-    let path = dir.join(format!("{name}.{}", if lang == Lang::Cpp { "cpp" } else { "c" }));
+    let path = dir.join(format!("{name}.{}", if cpp_backend(lang) { "cpp" } else { "c" }));
     fs::write(&path, text)?;
     Ok(path)
 }
 
 /// `duration`: end the app after that many seconds (servers that run until closed).
 pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Option<f64>) -> Result<Profile> {
-    let b = Build::parse(args)?;
+    let b = Build::parse(args, lang)?;
+    let mut patches = Patches::new(ctx)?;
     let found = describe(ctx, &b, lang)?;
     let dir = runtime_dir(ctx)?;
     let prof_c = runtime_source(&dir, "fa_prof", PROF_C, lang)?;
     let mut by_file: BTreeMap<&Path, Vec<(usize, String)>> = BTreeMap::new();
     for (i, d) in found.iter().enumerate() {
-        by_file.entry(&d.path).or_default().push((d.f.body_open + 1, format!(" FA_PROF({i});")));
+        if !d.f.device && !d.f.constant {
+            by_file.entry(&d.path).or_default().push((d.f.body_open + 1, format!(" FA_PROF({i});")));
+        }
     }
-    let mut patches = Patches::new(ctx)?;
     for (path, at) in by_file {
-        let text = fs::read_to_string(path)?;
+        let text = read_source(path, &path.to_string_lossy())?;
         patches.write(path, &insert_at(&text, at))?;
     }
     let bin = compile(ctx, cc, &b, &[prof_c], Some(&dir.join("fa_prof.h")));
@@ -919,7 +1132,12 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
             None => {}
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&ran) })
+    let notes = if lang == Lang::Cuda {
+        vec!["nvcc built the original GPU kernels. Function timings are host elapsed time. Use Nsight Systems to measure GPU kernels and transfers.".into()]
+    } else {
+        Vec::new()
+    };
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran) })
 }
 
 // ------------------------------------------------------------------ recording
@@ -1188,23 +1406,24 @@ fn cpp_record_prologue(hs: &Hotspot) -> String {
 }
 
 pub fn record(ctx: &Ctx, cc: &str, args: &[String], hs: &Hotspot, out: &Path, lang: Lang) -> Result<Recording> {
-    let b = Build::parse(args)?;
+    let b = Build::parse(args, lang)?;
+    let mut patches = Patches::new(ctx)?;
     let found = describe(ctx, &b, lang)?;
     let d = found
         .iter()
         .filter(|d| d.hs.file == hs.file && d.hs.qualname == hs.qualname)
         .min_by_key(|d| (d.hs.line as i64 - hs.line as i64).abs())
         .with_context(|| format!("{} isn't in {} any more: scan again", hs.qualname, hs.file))?;
-    let cpp = lang == Lang::Cpp || is_cpp_file(&hs.file);
+    ensure!(lang != Lang::Cuda || d.hs.portable(), "this CUDA function no longer qualifies as a host-only port");
+    let cpp = cpp_backend(lang) || is_cpp_file(&hs.file);
     let dir = runtime_dir(ctx)?;
     let (prologue, header, extra) = if cpp {
         (cpp_record_prologue(hs), dir.join("fa_rec.hpp"), vec![])
     } else {
         (c_record_prologue(hs)?, dir.join("fa_rec.h"), vec![runtime_source(&dir, "fa_rec", REC_C, lang)?])
     };
-    let text = fs::read_to_string(&d.path)?;
+    let text = read_source(&d.path, &hs.file)?;
     let meta = out.with_extension("meta.json");
-    let mut patches = Patches::new(ctx)?;
     patches
         .write(&d.path, &insert_at(&text, vec![(d.f.body_open + 1, format!(" {}", prologue.replace('\n', " ")))]))?;
     let bin = compile(ctx, cc, &b, &extra, Some(&header));
@@ -1225,13 +1444,25 @@ pub fn record(ctx: &Ctx, cc: &str, args: &[String], hs: &Hotspot, out: &Path, la
 
 // ------------------------------------------------------------------ the crate
 
+const INT_RULE_C: &str = if cfg!(windows) {
+    "C `int` and `long` are `i32` here (`long` has 32 bits on Windows), `long long` is `i64`; unsigned types wrap. Use `wrapping_*` where the original can overflow."
+} else {
+    "C `int` is `i32`, `long` is `i64` here; unsigned types wrap. Use `wrapping_*` where the original can overflow."
+};
+
+const INT_RULE_CPP: &str = if cfg!(windows) {
+    "`int` and `long` are `i32` here (`long` has 32 bits on Windows), `long long`/`int64_t` is `i64`, `size_t` is `u64`; unsigned types wrap. Use `wrapping_*` where the original can overflow."
+} else {
+    "`int` is `i32`, `long`/`long long`/`int64_t` is `i64`, `size_t` is `u64`; unsigned types wrap. Use `wrapping_*` where the original can overflow."
+};
+
 pub const FLAVOR_C: Flavor = Flavor {
     lang: Lang::C,
     fence: "c",
     rust_type: rust_type_c,
     default_json: |_| None,
     rules: &[
-        "C `int` is `i32`, `long` is `i64` here; unsigned types wrap. Use `wrapping_*` where the original can overflow.",
+        INT_RULE_C,
         "A `const T *` followed by a length arrives as a Vec, and the length parameter still arrives on its own.",
         "`const char *` arrives as a UTF-8 String: `strlen` and `s[i]` are bytes, use `as_bytes()` for the same behavior.",
         "Floats: compilers may fuse `a * b + c` into one FMA instruction (clang does on ARM), which rounds differently. If recorded results differ in the last digits, the original was built that way: use `f64::mul_add` there, or build the app with `-ffp-contract=off`.",
@@ -1247,7 +1478,7 @@ pub const FLAVOR_CPP: Flavor = Flavor {
     rust_type: cpp_rust_type,
     default_json: |_| None,
     rules: &[
-        "`int` is `i32`, `long long`/`int64_t` is `i64`, `size_t` is `u64`; unsigned types wrap. Use `wrapping_*` where the original can overflow.",
+        INT_RULE_CPP,
         "`std::string` arrives as a UTF-8 String: `size()` and `s[i]` are bytes, use `as_bytes()` for the same behavior.",
         "`std::vector` is Vec, `std::array<T, N>` is `[T; N]`, `std::map<std::string, T>` is BTreeMap (same key order), `std::pair` is a tuple.",
         "Return `Err(message)` where the original throws.",
@@ -1256,8 +1487,22 @@ pub const FLAVOR_CPP: Flavor = Flavor {
 };
 
 fn flavor(port: &Port) -> &'static Flavor {
-    if port.lang == Lang::Cpp { &FLAVOR_CPP } else { &FLAVOR_C }
+    match port.lang {
+        Lang::Cuda => &FLAVOR_CUDA,
+        Lang::Cpp => &FLAVOR_CPP,
+        _ => &FLAVOR_C,
+    }
 }
+
+const FLAVOR_CUDA: Flavor = Flavor {
+    lang: Lang::Cuda,
+    rules: &[
+        "Port the deterministic host computation only. Preserve integer widths, signedness and rounding.",
+        "Leave all CUDA kernel launches, memory transfers, streams and synchronization in the original C++/CUDA application.",
+        "Return Err(message) if the original throws. The application must complete its GPU work before producing the output used for bench.",
+    ],
+    ..FLAVOR_CPP
+};
 
 pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
     let task = native::scaffold(ctx, hs, helpers, port, flavor(port))?;
@@ -1538,8 +1783,20 @@ fn suffix(port: &Port) -> String {
     util::slug(&port.id)
 }
 
+/// `s` as a C string literal in ASCII. A byte past 0x7F is an octal escape (three digits, so a digit
+/// after it stays its own character): the file's encoding, whatever it is, can't change the path.
 fn c_string_literal(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x80.. => out.push_str(&format!("\\{b:03o}")),
+            _ => out.push(char::from(b)),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn param_list(hs: &Hotspot) -> String {
@@ -1550,7 +1807,10 @@ fn param_list(hs: &Hotspot) -> String {
         .join(", ")
 }
 
-const LOADER: &str = "#ifdef _WIN32\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#include <windows.h>\n#define FA_OPEN(p) ((void *) LoadLibraryA(p))\n#define FA_SYM(l, n) ((void *) GetProcAddress((HMODULE) (l), n))\n#else\n#include <dlfcn.h>\n#define FA_OPEN(p) dlopen(p, RTLD_NOW | RTLD_LOCAL)\n#define FA_SYM(l, n) dlsym(l, n)\n#endif";
+/// Loads the port: LoadLibrary or dlopen. Every bridge in a file repeats this block, so what it defines is guarded.
+/// LoadLibraryA reads the path in the ANSI code page, which turns a folder name outside it into a path
+/// that doesn't exist; the path is UTF-8 here, so it goes through LoadLibraryW.
+const LOADER: &str = "#ifdef _WIN32\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#include <windows.h>\n#ifndef FA_OPEN\nstatic void *fa_open_utf8(const char *p) {\n    int n = MultiByteToWideChar(CP_UTF8, 0, p, -1, NULL, 0);\n    WCHAR *w = n > 0 ? (WCHAR *) HeapAlloc(GetProcessHeap(), 0, (SIZE_T) n * sizeof(WCHAR)) : NULL;\n    HMODULE m = NULL;\n    if (w) {\n        if (MultiByteToWideChar(CP_UTF8, 0, p, -1, w, n) > 0) m = LoadLibraryW(w);\n        HeapFree(GetProcessHeap(), 0, w);\n    }\n    return (void *) m;\n}\n#define FA_OPEN(p) fa_open_utf8(p)\n#endif\n#define FA_SYM(l, n) ((void *) GetProcAddress((HMODULE) (l), n))\n#else\n#include <dlfcn.h>\n#define FA_OPEN(p) dlopen(p, RTLD_NOW | RTLD_LOCAL)\n#define FA_SYM(l, n) dlsym(l, n)\n#endif";
 
 /// The C bridge for a function fa_typed takes: its arguments go to the port as they are.
 fn c_typed_bridge(hs: &Hotspot, ps: &[TypedParam], s: &str, lib: &str) -> String {
@@ -1574,7 +1834,7 @@ int fa_on_{s}(void) {{
     return state;
 }}
 /* Sets *fa_ok to 0 (and the C version runs) if the port can't answer. */
-{ret} fa_fast_{s}(int *fa_ok, {params}) {{
+{ret} fa_fast_{s}(int *fa_ok{params}) {{
     {wide} fa_r = 0;
     *fa_ok = 0;
 {checks}    *fa_ok = fa_typed_{s}(&fa_r{args});
@@ -1583,7 +1843,7 @@ int fa_on_{s}(void) {{
         id = hs.id,
         loader = LOADER,
         types = ps.iter().map(|p| format!(", {}", p.c)).collect::<String>(),
-        params = param_list(hs),
+        params = comma_suffix(&param_list(hs)),
         checks = ps.iter().map(|p| p.check.as_str()).collect::<String>(),
         args = ps.iter().map(|p| format!(", {}", p.arg)).collect::<String>(),
     )
@@ -1689,7 +1949,7 @@ static void fa_str_S(fa_buf_S *b, const char *s) {{
     fa_put_S(b, "\"");
 }}
 /* Sets *fa_ok to 0 (and the C version runs) if the port can't answer. */
-{ret} fa_fast_S(int *fa_ok, {params}) {{
+{ret} fa_fast_S(int *fa_ok{params}) {{
     fa_buf_S fa_b = {{0}};
     size_t fa_n = 0;
     unsigned char *fa_out;
@@ -1716,9 +1976,13 @@ static void fa_str_S(fa_buf_S *b, const char *s) {{
 }}"#,
         id = hs.id,
         loader = LOADER,
-        params = param_list(hs),
+        params = comma_suffix(&param_list(hs)),
     );
     Ok(body.replace("_S", &format!("_{s}")))
+}
+
+fn comma_suffix(s: &str) -> String {
+    if s.is_empty() { String::new() } else { format!(", {s}") }
 }
 
 fn cpp_bridge(hs: &Hotspot, s: &str, lib: &str, namespaces: &[String]) -> String {
@@ -1763,9 +2027,9 @@ struct Lib {{
 inline Lib &lib() {{ static Lib l; return l; }}
 }} // namespace fa_bridge_S
 {open}bool fa_on_S() {{ return fa_bridge_S::lib().on; }}
-bool fa_fast_S({ret} &fa_out, {params}) {{
+bool fa_fast_S({ret} &fa_out{params}) {{
     std::string fa_in = "[";
-    if (!fa_bridge_S::enc_all(fa_in, {args})) return false;
+    if (!fa_bridge_S::enc_all(fa_in{args})) return false;
     fa_in += "]";
     size_t fa_n = 0;
     unsigned char *fa_raw = fa_bridge_S::lib().call((const unsigned char *) fa_in.data(), fa_in.size(), &fa_n);
@@ -1783,18 +2047,42 @@ bool fa_fast_S({ret} &fa_out, {params}) {{
         id = hs.id,
         loader = LOADER,
         json = JSON_HPP,
-        params = param_list(hs),
-        args = arg_names(hs).join(", "),
+        params = comma_suffix(&param_list(hs)),
+        args = comma_suffix(&arg_names(hs).join(", ")),
     );
     body.replace("_S", &format!("_{s}"))
 }
 
-fn find_body(name: &str, hint: u32) -> impl Fn(&str) -> Option<usize> {
-    let call = format!("{name}(");
-    let spaced = format!("{name} (");
-    move |text: &str| {
-        native::body_line(text, hint, |l| (l.contains(&call) || l.contains(&spaced)) && !l.trim_end().ends_with(';'))
+fn bridge_block(source: &str, id: &str, bridge: &str) -> String {
+    let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    backend::splice_marked(id, bridge, nl)
+}
+
+fn append_bridge(source: &str, id: &str, bridge: &str) -> String {
+    restore_bridge(source, id) + &bridge_block(source, id, bridge)
+}
+
+fn strip_bridge(source: &str, id: &str) -> Option<String> {
+    let (begin, end) = backend::markers("//", id);
+    for nl in ["\r\n", "\n"] {
+        let start = format!("{nl}{begin}{nl}{}{nl}", backend::OWNED_LINE_BREAK);
+        let end = format!("{nl}{end}{nl}");
+        if let Some(a) = source.find(&start)
+            && let Some(b) = source[a + start.len()..].find(&end)
+        {
+            let stop = a + start.len() + b + end.len();
+            return Some(source[..a].to_owned() + &source[stop..]);
+        }
     }
+    None
+}
+
+fn restore_bridge(source: &str, id: &str) -> String {
+    strip_bridge(source, id).unwrap_or_else(|| backend::strip_marked(source, "//", id))
+}
+
+fn restore_prologue(source: &str, id: &str) -> String {
+    strip_bridge(source, id).unwrap_or_else(|| native::strip_in_body(source, "//", id))
 }
 
 pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
@@ -1805,45 +2093,63 @@ pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
         .find(|h| h.id == port.id)
         .with_context(|| format!("{} isn't in the last scan", port.id))?;
     let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let cpp = port.lang == Lang::Cpp || is_cpp_file(&port.file);
-    let s = suffix(port);
+    let text = read_source(&file, &port.file)?;
+    let cpp = cpp_backend(port.lang) || is_cpp_file(&port.file);
     let (_, lib) = port.lang.artifact(&port.ext);
     let lib = c_string_literal(&util::forward_slashes(&ctx.lib_dir().join(lib)));
+    let patched = bridged(&text, hs, port, cpp, &lib)?;
+    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
+}
+
+/// `text` with the port switched on: its prologue in the function and its bridge at the end.
+/// `lib` is the C literal of the port library's path.
+fn bridged(text: &str, hs: &Hotspot, port: &Port, cpp: bool, lib: &str) -> Result<String> {
+    let text = restore_prologue(text, &port.id);
+    let function = parse(&text)
+        .into_iter()
+        .filter(|f| {
+            f.name == hs.name
+                && f.class == hs.owner
+                && f.params
+                    .iter()
+                    .map(|p| (&p.name, &p.annotation))
+                    .eq(hs.params.iter().map(|p| (&p.name, &p.annotation)))
+        })
+        .min_by_key(|f| line_of(&text, f.body_open).abs_diff(port.line))
+        .context("couldn't locate the function body; scan the app again")?;
+    let s = suffix(port);
     let ret = hs.returns.clone().unwrap_or_default();
     let args = arg_names(hs).join(", ");
     let (prologue, bridge) = if cpp {
-        let namespaces = parse(&text)
-            .into_iter()
-            .find(|f| f.name == hs.name && f.class == hs.owner)
-            .map(|f| f.namespaces)
-            .unwrap_or_default();
         (
             format!(
-                "bool fa_on_{s}();\nbool fa_fast_{s}({ret} &, {params});\nif (fa_on_{s}()) {{\n    {ret} fa_r{{}};\n    if (fa_fast_{s}(fa_r, {args})) return fa_r;\n}}",
-                params = param_list(hs)
+                "bool fa_on_{s}();\nbool fa_fast_{s}({ret} &{params});\nif (fa_on_{s}()) {{\n    {ret} fa_r{{}};\n    if (fa_fast_{s}(fa_r{args})) return fa_r;\n}}",
+                params = comma_suffix(&param_list(hs)),
+                args = comma_suffix(&args)
             ),
-            cpp_bridge(hs, &s, &lib, &namespaces),
+            cpp_bridge(hs, &s, lib, &function.namespaces),
         )
     } else {
         (
             format!(
-                "int fa_on_{s}(void);\n{ret} fa_fast_{s}(int *, {params});\nif (fa_on_{s}()) {{\n    int fa_ok;\n    {ret} fa_r = fa_fast_{s}(&fa_ok, {args});\n    if (fa_ok) return fa_r;\n}}",
-                params = param_list(hs)
+                "int fa_on_{s}(void);\n{ret} fa_fast_{s}(int *{params});\nif (fa_on_{s}()) {{\n    int fa_ok;\n    {ret} fa_r = fa_fast_{s}(&fa_ok{args});\n    if (fa_ok) return fa_r;\n}}",
+                params = comma_suffix(&param_list(hs)),
+                args = comma_suffix(&args)
             ),
-            c_bridge(hs, &s, &lib)?,
+            c_bridge(hs, &s, lib)?,
         )
     };
-    let patched = native::insert_in_body(&text, "//", &port.id, &prologue, find_body(&port.func, port.line.max(1)))?;
-    let patched = backend::append_marked(&patched, "//", &format!("{} bridge", port.id), &bridge);
-    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
+    let block = bridge_block(&text, &port.id, &prologue);
+    let mut patched = text;
+    patched.insert_str(function.body_open + 1, &block);
+    Ok(append_bridge(&patched, &format!("{} bridge", port.id), &bridge))
 }
 
 pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
     let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let text = native::strip_in_body(&text, "//", &port.id);
-    let text = backend::strip_marked(&text, "//", &format!("{} bridge", port.id));
+    let text = read_source(&file, &port.file)?;
+    let text = restore_prologue(&text, &port.id);
+    let text = restore_bridge(&text, &format!("{} bridge", port.id));
     fs::write(&file, text).with_context(|| format!("writing {}", port.file))
 }
 
@@ -2090,17 +2396,326 @@ mod tests {
         assert_eq!(detect("/usr/bin/gcc-14"), Some(Lang::C));
         assert_eq!(detect("clang-cl"), None.or(detect("clang-cl")));
         let b =
-            Build::parse(&["-O2".into(), "main.c".into(), "-o".into(), "app".into(), "--".into(), "x".into()]).unwrap();
+            Build::parse(&["-O2".into(), "main.c".into(), "-o".into(), "app".into(), "--".into(), "x".into()], Lang::C)
+                .unwrap();
         assert_eq!(
-            (b.flags, b.sources, b.args),
-            (vec!["-O2".to_string()], vec!["main.c".to_string()], vec!["x".to_string()])
+            (b.compile, b.sources, b.args),
+            (vec!["-O2".to_string(), "main.c".to_string()], vec!["main.c".to_string()], vec!["x".to_string()])
         );
+    }
+
+    /// (name, return type) of each function found.
+    fn found(src: &str) -> Vec<(String, String)> {
+        parse(src).into_iter().map(|f| (f.name, f.ret)).collect()
+    }
+
+    #[test]
+    fn files_as_windows_editors_save_them_scan_like_unix_ones() {
+        // a macro over two lines, one whose second line opens a brace nothing closes, then two functions
+        let lf = "#include <stdio.h>\n#define MIN(a, b) \\\n    ((a) < (b) ? (a) : (b))\n#define OPEN_BLOCK(x) \\\n    if (x) {\nint smaller(int a, int b) { return MIN(a, b); }\nint add(int a, int b) { return a + b; }\n";
+        let want = vec![("smaller".to_string(), "int".to_string()), ("add".to_string(), "int".to_string())];
+        assert_eq!(found(lf), want);
+        // CRLF line ends: the backslash is followed by \r before the \n
+        assert_eq!(found(&lf.replace('\n', "\r\n")), want);
+        // a byte order mark in front of the #include on the first line
+        assert_eq!(found(&format!("\u{feff}{lf}")), want);
+        assert_eq!(found(&format!("\u{feff}{}", lf.replace('\n', "\r\n"))), want);
+        let f = parse("\u{feff}#include <stdio.h>\nint add(int a, int b) { return a + b; }\n");
+        assert_eq!((f[0].ret.as_str(), f[0].decl_start), ("int", "\u{feff}#include <stdio.h>\n".len()));
+        // the text offsets into it stay the file's own
+        let crlf = "#define N \\\r\n    3\r\nint three(void) { return N; }\r\n";
+        let f = parse(crlf);
+        assert_eq!(&crlf[f[0].body_open..=f[0].body_close], "{ return N; }");
+    }
+
+    #[test]
+    fn a_source_that_isnt_utf8_is_told_so() {
+        let dir = std::env::temp_dir().join(format!("fa-cfamily-cp1252-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // a comment in cp1252: the e acute is the single byte 0xE9
+        fs::write(dir.join("a.c"), b"/* caf\xe9 */\nint add(int a, int b) { return a + b; }\n").unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let build = Build::parse(&["cc".into(), "a.c".into()], Lang::C).unwrap();
+        let err = describe(&ctx, &build, Lang::C).err().map(|e| e.to_string());
+        let _ = fs::remove_dir_all(&dir);
+        let err = err.expect("describe refuses the file");
+        assert!(err.starts_with("a.c isn't UTF-8 (byte 7 isn't): save the file as UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn non_ascii_whitespace_in_code_doesnt_panic() {
+        // compilers take a no-break space (U+00A0, two bytes) and U+3000 (three bytes) as whitespace
+        let f = parse("int\u{a0}add(int a, int b) { return a + b; }\n");
+        assert_eq!((f[0].name.as_str(), f[0].ret.as_str()), ("add", "int"));
+        let f = parse("int add(int\u{a0}a, int\u{3000}b) { return a + b; }\n");
+        assert_eq!(
+            f[0].params.iter().map(|p| (p.name.as_str(), p.annotation.as_deref())).collect::<Vec<_>>(),
+            [("a", Some("int")), ("b", Some("int"))]
+        );
+        let body = "return\u{3000}a + b;\n    return\u{a0}rand();";
+        let (stops, ..) = blockers(&f[0], body, false, &f);
+        assert!(stops.iter().any(|b| b.starts_with("not deterministic: rand")), "{stops:?}");
+    }
+
+    #[test]
+    fn long_has_the_width_of_the_platform() {
+        let wide = |signed: bool| Scalar::Int { signed, rust: if signed { "i64" } else { "u64" } };
+        let (long, ulong) = if cfg!(windows) { ("i32", "u32") } else { ("i64", "u64") };
+        for t in ["long", "long int"] {
+            assert_eq!(scalar(t), Some(Scalar::Int { signed: true, rust: long }), "{t}");
+        }
+        for t in ["unsigned long", "unsigned long int"] {
+            assert_eq!(scalar(t), Some(Scalar::Int { signed: false, rust: ulong }), "{t}");
+        }
+        // the 64-bit ones stay 64 bits
+        for t in ["long long", "int64_t", "ssize_t", "ptrdiff_t"] {
+            assert_eq!(scalar(t), Some(wide(true)), "{t}");
+        }
+        for t in ["unsigned long long", "uint64_t", "size_t"] {
+            assert_eq!(scalar(t), Some(wide(false)), "{t}");
+        }
+        assert_eq!(rust_type_c("unsigned long").as_deref(), Some(ulong));
+        assert_eq!(cpp_rust_type("const long&").as_deref(), Some(long));
+        // what the agent reads says the same
+        let says = |rule: &str| rule.contains(&format!("`{long}`"));
+        assert!(says(INT_RULE_C) && says(INT_RULE_CPP), "{INT_RULE_C} / {INT_RULE_CPP}");
+    }
+
+    #[test]
+    fn namespaces_and_extern_c_are_read_whole() {
+        let src = "namespace util::math {\nint mul(int a, int b) { return a * b; }\n}\nnamespace {\nint inner(int a) { return a; }\n}\ninline namespace v1 {\nint ver(int a) { return a; }\n}\nnamespace a { namespace b {\nint nested(int a) { return a; }\n} }\nextern \"C\" int add(int a, int b) { return a + b; }\nextern \"C\" {\nint sub(int a, int b) { return a - b; }\n}\nextern \"C\" __attribute__((unused)) static unsigned flag(void) { return 1; }\n";
+        let f = parse(src);
+        let seen: Vec<(&str, Vec<&str>, &str)> = f
+            .iter()
+            .map(|f| (f.name.as_str(), f.namespaces.iter().map(String::as_str).collect(), f.ret.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("mul", vec!["util", "math"], "int"),
+                ("inner", vec![""], "int"),
+                ("ver", vec!["v1"], "int"),
+                ("nested", vec!["a", "b"], "int"),
+                ("add", vec![], "int"),
+                ("sub", vec![], "int"),
+                ("flag", vec![], "unsigned"),
+            ]
+        );
+        assert!(!f[4].is_static && f[6].is_static);
+        // an extern "C" function is as portable as any other
+        let (stops, ..) = blockers(&f[4], "return a + b;", true, &f);
+        assert!(stops.is_empty(), "{stops:?}");
+    }
+
+    /// A C++ compiler that can include the standard library on this machine (clang 19 with a newer MSVC STL
+    /// refuses to, unless told to go on).
+    fn cpp_compiler() -> Option<&'static str> {
+        ["c++", "g++", "clang++"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok())
+    }
+
+    /// Whether this compiler can write its output into `dir`. MinGW's ld is ANSI-only on Windows, so a folder
+    /// outside the ANSI code page is out of its reach: the bridge is for the toolchains that can.
+    fn toolchain_writes_to(cc: &str, dir: &Path) -> bool {
+        fs::write(dir.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
+        let out = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        Command::new(cc).arg("probe.c").arg("-o").arg(out).current_dir(dir).output().is_ok_and(|o| o.status.success())
+    }
+
+    /// A port record for the bridge tests, of the function `name` in `src`.
+    fn bridge_target(src: &str, name: &str, lang: Lang) -> (Hotspot, Port) {
+        let f = parse(src).into_iter().find(|f| f.name == name).unwrap();
+        let id = format!("app.{name}");
+        let hs = Hotspot {
+            id: id.clone(),
+            name: f.name.clone(),
+            params: f.params.clone(),
+            returns: Some(f.ret.clone()),
+            owner: f.class.clone(),
+            ..Hotspot::default()
+        };
+        let port = Port {
+            id,
+            file: "app.cpp".into(),
+            module: "app".into(),
+            func: name.into(),
+            ext: "x".into(),
+            crate_dir: String::new(),
+            recorded: 0,
+            calls_seen: 0,
+            verify: None,
+            enabled: false,
+            lang,
+            owner: None,
+            line: line_of(src, f.decl_start),
+            sources: vec![],
+        };
+        (hs, port)
+    }
+
+    #[test]
+    fn functions_in_nested_namespaces_and_extern_c_link_with_their_bridge() {
+        let Some(cc) = cpp_compiler() else {
+            eprintln!("no C++ compiler on PATH, skipping");
+            return;
+        };
+        let source = "namespace util::math {\nint mul(int a, int b) {\n    return a * b;\n}\n}\nnamespace {\nint twice(int a) { return a * 2; }\n}\nextern \"C\" int add(int a, int b) { return a + b; }\nextern \"C\" {\nint sub(int a, int b) { return a - b; }\n}\nint main() { return util::math::mul(6, 7) + twice(4) + add(1, 2) + sub(9, 3) == 59 ? 0 : 1; }\n";
+        let mut text = source.to_string();
+        // the port library isn't there: the bridges load nothing and the C++ versions answer
+        for name in ["mul", "twice", "add", "sub"] {
+            let (hs, port) = bridge_target(source, name, Lang::Cpp);
+            text = bridged(&text, &hs, &port, true, &c_string_literal("no/such/lib.so")).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("fa-cpp-link-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.cpp"), &text).unwrap();
+        let exe = if cfg!(windows) { "app.exe" } else { "app" };
+        let built = Command::new(cc)
+            .args(["-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "app.cpp", "-o", exe])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ran = built.status.success().then(|| Command::new(dir.join(exe)).current_dir(&dir).status().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        assert!(ran.unwrap().success(), "the app answers as it did");
+        // the namespaces the bridge wraps itself in
+        assert!(text.contains("namespace util {\nnamespace math {\n"), "{text}");
+    }
+
+    #[test]
+    fn the_loader_is_repeatable_and_loads_from_a_non_ascii_path() {
+        let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok())
+        else {
+            eprintln!("no C compiler on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-loader-\u{e9}\u{65e5}\u{672c}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        if !toolchain_writes_to(cc, &dir) {
+            eprintln!("{cc} can't write to a folder outside the ANSI code page, skipping");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let lib = dir.join(if cfg!(windows) { "port.dll" } else { "port.so" });
+        fs::write(
+            dir.join("port.c"),
+            "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint fa_test_answer(void) { return 42; }\n",
+        )
+        .unwrap();
+        let mut shared = Command::new(cc);
+        shared.args(["-shared", "port.c", "-o"]).arg(&lib).current_dir(&dir);
+        if cfg!(not(windows)) {
+            shared.arg("-fPIC");
+        }
+        let shared = shared.output().unwrap();
+        // every bridge brings this block: two of them in one file, the way two ports share it
+        let main = format!(
+            "#include <stdio.h>\n{LOADER}\n{LOADER}\nint main(void) {{\n    int (*answer)(void) = NULL;\n    void *lib = FA_OPEN({});\n    if (lib) *(void **) &answer = FA_SYM(lib, \"fa_test_answer\");\n    return answer ? answer() : 1;\n}}\n",
+            c_string_literal(&util::forward_slashes(&lib))
+        );
+        fs::write(dir.join("main.c"), main).unwrap();
+        let mut link = Command::new(cc);
+        link.args(["-Wall", "-Wextra", "-Werror", "main.c", "-o"]).arg(if cfg!(windows) { "main.exe" } else { "main" });
+        if cfg!(target_os = "linux") {
+            link.arg("-ldl");
+        }
+        let linked = link.current_dir(&dir).output().unwrap();
+        let ran = linked.status.success().then(|| {
+            Command::new(dir.join(if cfg!(windows) { "main.exe" } else { "main" })).current_dir(&dir).status().unwrap()
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(shared.status.success(), "{}", String::from_utf8_lossy(&shared.stderr));
+        assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
+        assert_eq!(ran.unwrap().code(), Some(42), "the port library loaded and answered");
+        // the literal is ASCII whatever the path is, and a digit after an escape stays a digit
+        assert_eq!(c_string_literal("a\\\"\u{e9}1"), "\"a\\\\\\\"\\303\\2511\"");
+    }
+
+    #[test]
+    fn profile_and_record_write_to_a_folder_outside_the_ansi_code_page() {
+        let c = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
+        let cases = [(c, Lang::C, "main.c", "-O1"), (cpp_compiler(), Lang::Cpp, "main.cpp", "-std=c++17")];
+        let tmp = std::env::temp_dir();
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        for (cc, lang, file, flag) in cases {
+            let Some(cc) = cc else {
+                eprintln!("no compiler for {file} on PATH, skipping");
+                continue;
+            };
+            let dir = tmp.join(format!("fa-{file}-\u{e9}\u{65e5}\u{672c}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            if !toolchain_writes_to(cc, &dir) {
+                eprintln!("{cc} can't write to a folder outside the ANSI code page, skipping {file}");
+                let _ = fs::remove_dir_all(&dir);
+                continue;
+            }
+            let main = "int work(int n) {\n    int s = 0;\n    for (int i = 0; i < n; i++) s += i * i % 7;\n    return s;\n}\n\nint main() {\n    int t = 0;\n    for (int k = 1; k < 30; k++) t += work(k * 1000);\n    return t > 0 ? 0 : 1;\n}\n";
+            fs::write(dir.join(file), main).unwrap();
+            let args = [flag, "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", file].map(String::from);
+            let ctx = Ctx::open(&dir).unwrap();
+            let profiled = profile(&ctx, cc, &args, lang, None);
+            let described = describe(&ctx, &Build::parse(&args, lang).unwrap(), lang).unwrap();
+            let hs = described.iter().find(|d| d.hs.name == "work").unwrap().hs.clone();
+            let out = ctx.fast.join("recordings.jsonl");
+            let recorded = record(&ctx, cc, &args, &hs, &out, lang);
+            let calls = fs::read_to_string(&out).unwrap_or_default().lines().count();
+            let _ = fs::remove_dir_all(&dir);
+            let profiled = profiled.unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            assert!(profiled.functions.iter().any(|f| f.name == "work" && f.ncalls == 29), "{:?}", profiled.functions);
+            let recorded = recorded.unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            assert_eq!(recorded.calls, 29, "{file}");
+            assert!(calls >= 29, "{file}: {calls} recorded calls were written");
+        }
     }
 
     /// How the tests build C and C++: without fusing `a * b + c` into one FMA instruction, which clang does
     /// by default on ARM (macOS) and which rounds differently from the ports written here.
     #[cfg(unix)]
     const C_FLAGS: [&str; 2] = ["-O2", "-ffp-contract=off"];
+
+    #[test]
+    fn nvcc_keeps_link_order_and_never_treats_device_code_as_host() {
+        let flags = ["-O2", "app.cu", "-lcublas", "-Xcompiler", "flags.cpp", "-o", "ignored.exe", "--", "7"];
+        let args: Vec<_> = flags.into_iter().map(str::to_string).collect();
+        let build = Build::parse(&args, Lang::Cuda).unwrap();
+        assert_eq!(build.sources, ["app.cu"]);
+        assert_eq!(build.compile, flags[..5]);
+        assert_eq!(build.args, ["7"]);
+        assert!(Build::parse(&["-ptx".into(), "app.cu".into()], Lang::Cuda).is_err());
+        assert_eq!(detect("C:\\CUDA\\bin\\nvcc.exe"), Some(Lang::Cuda));
+
+        let source = "__global__ void kernel(int *out) { *out = 5; }\n\
+            __host__ __device__ int shared(int x) { return x; }\n\
+            __host__ int launch(int x) { kernel<<<1, 1>>>(nullptr); return x; }\n\
+            int pure(int x) { if (x != 0) return x; return 5; }\n";
+        let funcs = parse(source);
+        assert_eq!(funcs.len(), 4);
+        assert!(funcs[0].device && funcs[1].device);
+        assert!(!funcs[2].device && !funcs[3].device);
+        let body = |i: usize| &source[funcs[i].body_open + 1..funcs[i].body_close];
+        assert!(cuda_unsafe_call(body(2), &funcs));
+        assert!(!cuda_unsafe_call(body(3), &funcs));
+        assert!(cuda_unsafe_call("return cudaMemcpy(dst, src, count, kind);", &funcs));
+        assert!(!cuda_external_state(&funcs[3], "int local = x; return local;", &funcs));
+        assert!(cuda_external_state(&funcs[3], "return static_cast<int>(device_count);", &funcs));
+    }
+
+    #[test]
+    fn removing_native_bridges_restores_exact_eof_and_other_ports() {
+        for original in ["int foo;", "int foo;\n", "int foo;\r\n\r\n", "int foo;\n\n\n"] {
+            let one = append_bridge(original, "one bridge", "a\nb");
+            let two = append_bridge(&one, "two bridge", "c");
+            let left = restore_bridge(&two, "one bridge");
+            assert_eq!(restore_bridge(&left, "two bridge"), original);
+            assert_eq!(restore_bridge(&one, "one bridge"), original);
+        }
+    }
 
     /// A C or C++ project in a temp folder: scanned, each (id, port.rs) ported and built, then all
     /// enabled. None without a compiler or cargo.
@@ -2452,8 +3067,13 @@ mod tests {
             crate::pipeline::disable(&dir, Some(id)).unwrap();
         }
         // other tests building meanwhile can slow the recorded calls down: record those again
+        // the clock is measured afresh by every replay: keep the one that judged it, so a second
+        // reading a hair faster can't flip a function sitting right at the threshold
+        let mut judged = None;
         for _ in 0..5 {
-            if replay(&dir, "geo.dist2").too_cheap() {
+            let v = replay(&dir, "geo.dist2");
+            if v.too_cheap() {
+                judged = Some(v);
                 break;
             }
             let out = crate::pipeline::port(&dir, Some("geo.dist2"), 200).unwrap();
@@ -2464,7 +3084,8 @@ mod tests {
         // what verify keeps for enable
         let mut ctx = Ctx::open(&dir).unwrap();
         let [cheap, costly] = ports.map(|(id, _)| {
-            let v = Verify { built: true, lang: Lang::C, ..replay(&dir, id) };
+            let measured = judged.clone().filter(|_| id == "geo.dist2").unwrap_or_else(|| replay(&dir, id));
+            let v = Verify { built: true, lang: Lang::C, ..measured };
             ctx.state.ports.get_mut(id).unwrap().verify = Some(v.clone());
             v
         });
@@ -2489,6 +3110,78 @@ mod tests {
         assert!(original.ends_with("empty ranges 400\n"), "{original}");
         assert_eq!(enabled, original);
         forced.unwrap();
+    }
+
+    #[test]
+    fn describe_preserves_multiline_and_allman_signatures() {
+        let dir = std::env::temp_dir().join(format!("fa-cfamily-desc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let c_src = concat!(
+            "#include <stddef.h>\n",
+            "// leading comment\n",
+            "long count(const int *xs, size_t n, int max)\n",
+            "{\n",
+            "    return (long) n + max;\n",
+            "}\n\n",
+            "int weighted_sum(\n",
+            "    const int *xs,\n",
+            "    size_t n,\n",
+            "    int weight\n",
+            ") {\n",
+            "    return weight;\n",
+            "}\n\n",
+            "int *first_ptr(int *xs)\n",
+            "{\n",
+            "    return xs;\n",
+            "}\n\n",
+            "int inline_ok(int a) { return a + 1; }\n",
+        );
+        let cpp_src = concat!(
+            "#include <utility>\n",
+            "std::pair<int, int> make_pair_fn(\n",
+            "    int a,\n",
+            "    int b\n",
+            ")\n",
+            "{\n",
+            "    return {a, b};\n",
+            "}\n",
+        );
+        fs::write(dir.join("demo.c"), c_src).unwrap();
+        fs::write(dir.join("demo.cpp"), cpp_src).unwrap();
+
+        let ctx = Ctx::open(&dir).unwrap();
+        let c_desc = describe(&ctx, &Build::parse(&["cc".into(), "demo.c".into()], Lang::C).unwrap(), Lang::C).unwrap();
+        fn by<'a>(items: &'a [Described], name: &str) -> &'a Hotspot {
+            &items.iter().find(|d| d.hs.name == name).unwrap().hs
+        }
+
+        let count = by(&c_desc, "count");
+        assert_eq!(count.line, 3);
+        assert_eq!(count.source, "long count(const int *xs, size_t n, int max)\n{\n    return (long) n + max;\n}");
+
+        let wsum = by(&c_desc, "weighted_sum");
+        assert_eq!(wsum.line, 8);
+        assert_eq!(
+            wsum.source,
+            "int weighted_sum(\n    const int *xs,\n    size_t n,\n    int weight\n) {\n    return weight;\n}"
+        );
+
+        let fptr = by(&c_desc, "first_ptr");
+        assert_eq!(fptr.line, 16);
+        assert_eq!(fptr.source, "int *first_ptr(int *xs)\n{\n    return xs;\n}");
+
+        let inline_ok = by(&c_desc, "inline_ok");
+        assert_eq!(inline_ok.line, 21);
+        assert_eq!(inline_ok.source, "int inline_ok(int a) { return a + 1; }");
+
+        let cpp_desc =
+            describe(&ctx, &Build::parse(&["c++".into(), "demo.cpp".into()], Lang::Cpp).unwrap(), Lang::Cpp).unwrap();
+        let mp = by(&cpp_desc, "make_pair_fn");
+        assert_eq!(mp.line, 2);
+        assert_eq!(mp.source, "std::pair<int, int> make_pair_fn(\n    int a,\n    int b\n)\n{\n    return {a, b};\n}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The typed glue generated into every C port, compiled here as it is there: next to the

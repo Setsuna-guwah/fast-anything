@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Functions under this share of the run aren't worth porting.
+/// Functions under this share of the run aren't worth porting. It applies to the time a port can
+/// actually speed up (the function's own body, plus helpers it covers) as well as to its total.
 pub const WORTH_IT: f64 = 0.02;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -14,8 +15,10 @@ pub struct Param {
     pub default: Option<String>,
     /// Keyword-only (after `*` in Python; Ruby's keyword arguments).
     pub kwonly: bool,
-    /// Takes the remaining positional arguments, as one array (Ruby's `*rest`).
+    /// Takes the remaining positional arguments, as one array (Ruby's `*rest`, Python's `*args`).
     pub splat: bool,
+    /// Takes the remaining keyword arguments, as one mapping (Python's `**kwargs`).
+    pub kwsplat: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,6 +39,9 @@ pub struct Hotspot {
     pub share: f64,
     /// Share of the run spent in this function's own body, excluding callees.
     pub self_share: f64,
+    /// Share of the run in this function's own body plus the bodies of the helpers it covers: the
+    /// time a port can speed up. None in state saved before it was stored.
+    pub own_share: Option<f64>,
     /// 0 = can't be ported, 1 = ideal candidate.
     pub portability: f64,
     pub score: f64,
@@ -62,7 +68,25 @@ impl Hotspot {
     }
 
     pub fn worth_it(&self) -> bool {
-        self.portable() && self.covered_by.is_none() && self.share >= WORTH_IT
+        self.portable() && self.covered_by.is_none() && self.share >= WORTH_IT && !self.in_callees()
+    }
+
+    /// How good a pick this is among overloads, which share an id: 0 the one worth porting, 1 one that can be
+    /// ported, 2 neither.
+    pub fn pick_order(&self) -> u8 {
+        if self.worth_it() {
+            0
+        } else if self.portable() {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Most of the time is in calls this function makes that a port can't take along (a database,
+    /// the network, a library), not in its own body.
+    pub fn in_callees(&self) -> bool {
+        self.own_share.is_some_and(|own| own < WORTH_IT)
     }
 
     /// Share of `wall` spent in this function's own body (excludes callees), falling back to
@@ -80,7 +104,7 @@ impl Hotspot {
     /// Why it isn't worth porting, if it isn't.
     pub fn why_not(&self) -> Option<String> {
         if let Some(by) = &self.covered_by {
-            Some(format!("ported inside {by}"))
+            Some(format!("covered by {by}"))
         } else if let Some(b) = self.blockers.first() {
             Some(b.clone())
         } else if self.share < WORTH_IT {
@@ -90,7 +114,14 @@ impl Hotspot {
                 WORTH_IT * 100.0
             ))
         } else {
-            None
+            self.own_share.filter(|&own| own < WORTH_IT).map(|own| {
+                format!(
+                    "time is in its callees or I/O, not its own code ({:.1}% self of {:.1}% total, {:.0}% needed)",
+                    own * 100.0,
+                    self.share * 100.0,
+                    WORTH_IT * 100.0
+                )
+            })
         }
     }
 }
@@ -236,7 +267,7 @@ pub fn rank(mut list: Vec<Hotspot>, wall: f64) -> Vec<Hotspot> {
                 .filter(|&j| {
                     let g = &list[j];
                     g.portable()
-                        && g.id != h.id
+                        && j != i
                         && g.share >= 0.9 * h.share
                         && g.calls.iter().any(|c| helper_indices(&list, g, c).contains(&i))
                 })
@@ -244,6 +275,21 @@ pub fn rank(mut list: Vec<Hotspot>, wall: f64) -> Vec<Hotspot> {
         })
         .collect();
     uncover_one_per_ring(&mut covers, &list);
+    // A function's own time counts for the outermost function that covers it.
+    let mut own = vec![0.0; list.len()];
+    for i in 0..list.len() {
+        let mut root = i;
+        for _ in 0..list.len() {
+            match covers[root] {
+                Some(j) => root = j,
+                None => break,
+            }
+        }
+        own[root] += list[i].self_share;
+    }
+    for (h, own) in list.iter_mut().zip(own) {
+        h.own_share = Some(own);
+    }
     for (i, cover) in covers.into_iter().enumerate() {
         if let Some(j) = cover {
             list[i].covered_by = Some(list[j].id.clone());
@@ -251,7 +297,26 @@ pub fn rank(mut list: Vec<Hotspot>, wall: f64) -> Vec<Hotspot> {
         }
     }
     list.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.share.total_cmp(&a.share)));
+    best_overload_first(&mut list);
     list
+}
+
+/// Overloads share an id, and whatever looks a function up by id takes the first one listed. So among
+/// functions with the same id, the one worth porting (else one that can be ported) takes the earliest of
+/// their places; the rest of the order stays.
+fn best_overload_first(list: &mut [Hotspot]) {
+    let mut places: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, h) in list.iter().enumerate() {
+        places.entry(h.id.as_str()).or_default().push(i);
+    }
+    let shared: Vec<Vec<usize>> = places.into_values().filter(|p| p.len() > 1).collect();
+    for places in shared {
+        let mut group: Vec<Hotspot> = places.iter().map(|&i| std::mem::take(&mut list[i])).collect();
+        group.sort_by_key(Hotspot::pick_order);
+        for (&i, h) in places.iter().zip(group) {
+            list[i] = h;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +330,8 @@ mod tests {
             file: "app.py".into(),
             module: module.map(Into::into),
             cumtime,
+            // a leaf by default: all its time is its own
+            tottime: cumtime,
             portability,
             blockers: if blocked { vec!["does I/O: print".into()] } else { vec![] },
             ..Default::default()
@@ -279,6 +346,34 @@ mod tests {
         assert_eq!(ranked[0].id, "fuzzy.find_duplicates");
         assert_eq!(ranked[1].covered_by.as_deref(), Some("fuzzy.find_duplicates"));
         assert!(!ranked[1].worth_it());
+    }
+
+    #[test]
+    fn time_in_callees_is_not_worth_porting() {
+        // 60% of the run is inside the function, but only 0.2% in its own body: the rest is a database
+        let mut query = hs("fetch_rows", Some("app"), 6.0, 1.0, false);
+        query.tottime = 0.02;
+        let ranked = rank(vec![query], 10.0);
+        assert!(!ranked[0].worth_it() && ranked[0].in_callees());
+        let why = ranked[0].why_not().unwrap();
+        assert!(why.starts_with("time is in its callees or I/O") && why.contains("0.2% self of 60.0% total"), "{why}");
+    }
+
+    #[test]
+    fn self_time_of_covered_helpers_counts_for_their_caller() {
+        // the driver's own body is 0.1%, but the helper it covers is 59%: porting the driver ports both
+        let mut driver = hs("driver", Some("app"), 6.0, 1.0, false);
+        driver.tottime = 0.01;
+        driver.calls = vec!["lev".into()];
+        let mut lev = hs("lev", Some("app"), 5.9, 1.0, false);
+        lev.tottime = 5.9;
+        let ranked = rank(vec![lev, driver], 10.0);
+        assert_eq!(ranked[0].id, "app.driver");
+        assert!(ranked[0].worth_it(), "{:?}", ranked[0].own_share);
+        assert!((ranked[0].own_share.unwrap() - 0.591).abs() < 1e-9);
+        // state saved before own_share existed keeps its old verdict
+        let legacy = Hotspot { share: 0.5, self_share: 0.0, ..Hotspot::default() };
+        assert!(legacy.own_share.is_none() && legacy.worth_it());
     }
 
     #[test]
@@ -312,7 +407,7 @@ mod tests {
         );
         assert_eq!(ranked[0].id, "fuzzy.lev");
         assert!((ranked[0].share - 0.9).abs() < 1e-9);
-        assert_eq!(ranked[0].self_share, 0.0);
+        assert!((ranked[0].self_share - 0.9).abs() < 1e-9);
         assert_eq!(ranked[1].id, "fuzzy.norm");
         assert_eq!(ranked[2].id, "app.py:main");
         assert_eq!(ranked[2].score, 0.0);
@@ -386,7 +481,7 @@ mod tests {
         assert!(by_id(&ranked, "m.outer").worth_it());
         let inner = by_id(&ranked, "m.inner");
         assert_eq!(inner.covered_by.as_deref(), Some("m.outer"));
-        assert_eq!(inner.why_not().as_deref(), Some("ported inside m.outer"));
+        assert_eq!(inner.why_not().as_deref(), Some("covered by m.outer"));
     }
 
     #[test]
@@ -574,7 +669,7 @@ mod tests {
             assert!(by_id(&ranked, "m.outer").portable(), "{blocker}");
             let inner = by_id(&ranked, "m.inner");
             assert_eq!(inner.covered_by.as_deref(), Some("m.outer"), "{blocker}");
-            assert_eq!(inner.why_not().as_deref(), Some("ported inside m.outer"), "{blocker}");
+            assert_eq!(inner.why_not().as_deref(), Some("covered by m.outer"), "{blocker}");
         }
     }
 
@@ -591,5 +686,48 @@ mod tests {
             );
             assert!(!by_id(&ranked, "m.outer").portable(), "{called}");
         }
+    }
+
+    #[test]
+    fn overloads_share_an_id_and_the_one_worth_porting_comes_first() {
+        // work(n) hands over to the loop in work(n, mod): all the time is in its callee, so the delegator
+        // takes the bigger share and would list first
+        let overload = |line: u32, cumtime: f64, tottime: f64| Hotspot {
+            line,
+            file: "App.java".into(),
+            tottime,
+            ..hs("work", Some("App"), cumtime, 1.0, false)
+        };
+        let ranked = rank(vec![overload(2, 9.9, 0.0), overload(6, 9.5, 9.5)], 10.0);
+        assert!(ranked.iter().all(|h| h.id == "App.work"));
+        assert_eq!((ranked[0].line, ranked[1].line), (6, 2));
+        assert!(ranked[0].worth_it() && !ranked[1].worth_it() && ranked[1].in_callees());
+        assert_eq!(ranked.iter().map(Hotspot::pick_order).collect::<Vec<_>>(), [0, 1]);
+        // the order of the rest doesn't change
+        let other = Hotspot { file: "App.java".into(), ..hs("scan", Some("App"), 9.7, 1.0, false) };
+        let ranked = rank(vec![overload(2, 9.9, 0.0), other, overload(6, 9.5, 9.5)], 10.0);
+        assert_eq!(
+            ranked.iter().map(|h| (h.id.as_str(), h.line)).collect::<Vec<_>>(),
+            [("App.work", 6), ("App.scan", 0), ("App.work", 2)]
+        );
+    }
+
+    #[test]
+    fn an_overload_that_calls_its_sibling_covers_it() {
+        // C++: f(int x) { return f(x, 7); }, and the loop is in f(int x, int m)
+        let overload = |line: u32, cumtime: f64, tottime: f64, calls: &[&str]| Hotspot {
+            line,
+            file: "main.cpp".into(),
+            tottime,
+            ..calling(hs("f", Some("main"), cumtime, 1.0, false), calls)
+        };
+        let ranked = rank(vec![overload(3, 9.0, 9.0, &[]), overload(8, 9.5, 0.1, &["f"])], 10.0);
+        assert_eq!(ranked[0].line, 8, "the outer one is the one to port");
+        assert!(ranked[0].worth_it() && ranked[0].covered_by.is_none());
+        assert_eq!(ranked[1].covered_by.as_deref(), Some("main.f"));
+        assert!((ranked[0].own_share.unwrap() - 0.91).abs() < 1e-9, "{:?}", ranked[0].own_share);
+        // a function never covers itself
+        let ranked = rank(vec![overload(8, 9.5, 9.5, &["f"])], 10.0);
+        assert!(ranked[0].worth_it() && ranked[0].covered_by.is_none());
     }
 }

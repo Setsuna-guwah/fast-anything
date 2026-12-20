@@ -319,7 +319,7 @@ function parseParams(text) {
     if (eq >= 0) name = p.slice(0, eq).trim();
     const rest = name.startsWith("...");
     if (rest) name = name.slice(3);
-    const colon = name.indexOf(":");
+    const colon = colonAt(name); // not the `:` inside `{ a: x, b }`
     if (colon >= 0) {
       annotation = name.slice(colon + 1).trim();
       name = name.slice(0, colon).trim();
@@ -643,6 +643,35 @@ function importsOf(src, code) {
   return out;
 }
 
+/** Local name -> module for the types and values a function can take that are not plain data: whatever
+ *  a runtime module hands out (`import type { Database } from "bun:sqlite"`, `import { Stats } from "node:fs"`).
+ *  Type-only imports count: a parameter annotated with one is a handle, not data (#200). */
+function opaqueImportsOf(code, src) {
+  const out = new Map();
+  const runtime = (mod) => /^(?:bun|ext):/.test(mod) || mod === "bun" || IO_MODULES.has(mod.replace(/^node:/, "").split("/")[0]);
+  const keep = (local, mod) => {
+    local = local.trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(local) && runtime(mod)) out.set(local, mod);
+  };
+  for (const m of code.matchAll(/^[ \t]*import\s+(?:type\s+)?([^;"'`]*?)\s*from\s*(["'])/gm)) {
+    const q = m.index + m[0].length - 1;
+    const close = code.indexOf(code[q], q + 1);
+    if (close < 0) continue;
+    const mod = src.slice(q + 1, close);
+    const clause = m[1];
+    const named = clause.match(/\{([^}]*)\}/);
+    for (const part of splitTop(clause.replace(/\{[^}]*\}/, ""))) {
+      const ns = part.match(/^\*\s*as\s+([\w$]+)$/);
+      keep(ns ? ns[1] : part, mod);
+    }
+    for (const part of named ? splitTop(named[1]) : []) {
+      const [member, local = member] = part.replace(/^type\s+(?!as\b)/, "").split(/\s+as\s+/);
+      keep(local, mod);
+    }
+  }
+  return out;
+}
+
 /** Whether `before` ends with a member-access `.` (or `?.`), excluding the spread/rest `...` operator. */
 function isPropAccess(before) {
   return before.endsWith(".") && !before.endsWith("...");
@@ -750,19 +779,69 @@ function importedCalls(imports, body, paramNames, seen, shadowCache) {
 
 const parsed = new Map();
 
+/** How many `<` of `s` are still open (an arrow's `=>` isn't one). */
+function openAngles(s) {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "<") depth++;
+    else if (s[i] === ">" && s[i - 1] !== "=") depth--;
+  }
+  return depth;
+}
+
+/** [start, end] (both inclusive) of a function's body, given the index just after its parameter list: the
+ *  block of `) {`, `): T {` (T may be an object type, `{ a: number }`) and `=> {`, or the whole expression
+ *  of `=> expr` (up to its `;`, which it keeps), however many lines it takes. Null when there's no body. */
+function bodyOf(code, after) {
+  let i = after;
+  const skipSpace = () => {
+    while (i < code.length && /\s/.test(code[i])) i++;
+  };
+  skipSpace();
+  if (code[i] === ":") {
+    // a return type: a `{` right after `:`, `|` or `&` opens an object type; any other one opens the body
+    let depth = 0;
+    let prev = ":";
+    for (i++; i < code.length; i++) {
+      const c = code[i];
+      if (depth === 0 && (c === ";" || (c === "=" && code[i + 1] === ">") || (c === "{" && !":|&".includes(prev)))) break;
+      if ("([{<".includes(c)) depth++;
+      else if (")]}>".includes(c) && code[i - 1] !== "=") depth--;
+      if (!/\s/.test(c)) prev = c;
+    }
+  }
+  skipSpace();
+  const arrow = code[i] === "=" && code[i + 1] === ">";
+  if (arrow) {
+    i += 2;
+    skipSpace();
+  }
+  if (code[i] === "{") {
+    const end = matching(code, i);
+    return end < 0 ? null : [i, end];
+  }
+  if (!arrow) return null;
+  let end = expressionEnd(code, i);
+  // a comma inside type arguments (`new Map<string, number>(xs)`) doesn't end the expression
+  while (code[end] === "," && openAngles(code.slice(i, end)) > 0) end = expressionEnd(code, end + 1);
+  if (code[end] === ";") return [i, end];
+  while (end > i && /\s/.test(code[end - 1])) end--;
+  return end > i ? [i, end - 1] : null;
+}
+
 function describe(file, line0, name, entry, root) {
   if (!parsed.has(file)) {
     try {
       const src = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
       const code = codeOnly(src, { jsx: /\.[jt]sx$/i.test(file) });
-      parsed.set(file, { src, code, top: topLevelFunctions(src), imports: importsOf(src, code) });
+      parsed.set(file, { src, code, top: topLevelFunctions(src), imports: importsOf(src, code), opaque: opaqueImportsOf(code, src) });
     } catch {
       parsed.set(file, null);
     }
   }
   const f = parsed.get(file);
   if (!f) return null;
-  const { src, code, top, imports } = f;
+  const { src, code, top, imports, opaque } = f;
   const lines = code.split("\n");
   const n = esc(name);
   const patterns = [
@@ -830,17 +909,9 @@ function describe(file, line0, name, entry, root) {
   const after = close + 1;
   const sig = src.slice(after, after + 400).match(/^\s*:\s*([^{=]+?)\s*(\{|=>)/);
   const returns = sig ? sig[1].trim() : null;
-  let bodyStart = code.indexOf("{", after);
-  const between = code.slice(after, bodyStart < 0 ? code.length : bodyStart + 1);
-  let bodyEnd;
-  if (bodyStart >= 0 && !/=>\s*[^\s{]/.test(between)) bodyEnd = matching(code, bodyStart);
-  else {
-    bodyStart = after;
-    const semi = code.indexOf(";", after);
-    const nl = code.indexOf("\n", after);
-    bodyEnd = Math.min(semi < 0 ? code.length : semi, nl < 0 ? code.length : nl);
-  }
-  if (bodyEnd < 0) return null;
+  const bounds = bodyOf(code, after);
+  if (!bounds) return null;
+  const [bodyStart, bodyEnd] = bounds;
   const body = code.slice(bodyStart, bodyEnd + 1);
 
   const paramNames = new Set(topParts(code.slice(open + 1, close)).flatMap(bindingNames));
@@ -856,6 +927,13 @@ function describe(file, line0, name, entry, root) {
   if (helpers.length) warnings.push("calls " + helpers.slice(0, 3).join(", ") + ", they get ported together with it");
 
   const params = parseParams(src.slice(open + 1, close));
+  for (const p of params) {
+    const hit = p.annotation && [...opaque].find(([local]) => new RegExp("(?<![\\w$.])" + esc(local) + "(?![\\w$])").test(p.annotation));
+    if (hit) {
+      blockers.push(`takes ${hit[0]} from ${hit[1]}, which isn't plain data`);
+      break;
+    }
+  }
   if (params.some((p) => p.rest)) {
     warnings.push("takes ...rest parameters");
     factor *= 0.7;
@@ -1007,7 +1085,7 @@ function dec(v) {
     case "$float": return Number(x);
     case "$undefined": return undefined;
     case "$bigint": return BigInt(x);
-    case "$typed": return new globalThis[x[0]](x[1].map((e) => (x[0].startsWith("Big") ? BigInt(e) : e)));
+    case "$typed": return new globalThis[x[0]](x[1].map((e) => (x[0].startsWith("Big") ? BigInt(e) : typeof e === "number" ? e : dec(e))));
     case "$map": return new Map(x.map(([k, e]) => [dec(k), dec(e)]));
     case "$set": return new Set(x.map(dec));
     case "$object": return Object.fromEntries(x.map(([k, e]) => [k, dec(e)]));
@@ -1016,31 +1094,31 @@ function dec(v) {
 }
 
 // Numbers match within 1e-9 of their size, or of `scale` (the largest number in the expected array
-// holding them) unless both are whole. -0 isn't 0: it prints differently.
+// holding them), except whole numbers in the exact range, which must be equal. -0 isn't 0: it prints
+// differently. The kinds must agree too: a BigInt isn't a number, an Array isn't a typed array (or a
+// Float64Array an Int32Array), a Map or Set isn't an object.
 function same(a, b, scale = 0) {
   if (a == null && b == null) return true;
   if (typeof a === "number" && typeof b === "number") {
     if (a === b || Number.isNaN(a) || Number.isNaN(b)) return Object.is(a, b);
     if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+    if (Number.isSafeInteger(a) && Number.isSafeInteger(b)) return false;
     if (Number.isInteger(a) && Number.isInteger(b)) scale = 0;
     return Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b), scale);
   }
-  if (typeof a === "bigint" || typeof b === "bigint") {
-    try {
-      return BigInt(a) === BigInt(b);
-    } catch {
-      return false;
-    }
-  }
+  if (typeof a === "bigint" || typeof b === "bigint") return typeof a === typeof b && a === b;
   const seq = (x) => Array.isArray(x) || (ArrayBuffer.isView(x) && !(x instanceof DataView));
-  if (seq(a) && seq(b)) {
+  if (seq(a) || seq(b)) {
+    if (!seq(a) || !seq(b) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
     let big = 0;
     for (const x of a) if (typeof x === "number" && Number.isFinite(x)) big = Math.max(big, Math.abs(x));
     return a.length === b.length && Array.from(a).every((x, i) => same(x, b[i], big));
   }
-  if (a instanceof Set && b instanceof Set) return a.size === b.size && [...a].every((x) => b.has(x));
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, x]) => b.has(k) && same(x, b.get(k)));
-  if (a && b && typeof a === "object" && typeof b === "object") {
+  if (a instanceof Set || b instanceof Set) return a instanceof Set && b instanceof Set && a.size === b.size && [...a].every((x) => b.has(x));
+  if (a instanceof Map || b instanceof Map)
+    return a instanceof Map && b instanceof Map && a.size === b.size && [...a].every(([k, x]) => b.has(k) && same(x, b.get(k)));
+  const plain = (x) => x !== null && typeof x === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(x));
+  if (plain(a) && plain(b)) {
     const ka = Object.keys(a);
     return ka.length === Object.keys(b).length && ka.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]));
   }
@@ -1218,7 +1296,8 @@ function enc(v) {
   if (typeof v === "bigint") return { $bigint: v.toString() };
   if (Array.isArray(v)) return v.map(enc);
   if (ArrayBuffer.isView(v) && !(v instanceof DataView))
-    return { $typed: [v.constructor.name, Array.from(v, (x) => (typeof x === "bigint" ? x.toString() : x))] };
+    // NaN, Infinity and -0 are tagged like plain numbers: JSON would turn them into null and 0
+    return { $typed: [v.constructor.name, Array.from(v, (x) => (typeof x === "bigint" ? x.toString() : Number.isFinite(x) && !Object.is(x, -0) ? x : enc(x)))] };
   if (v instanceof Map) return { $map: [...v].map(([k, x]) => [enc(k), enc(x)]) };
   if (v instanceof Set) return { $set: [...v].map(enc) };
   if (typeof v === "object") {
@@ -1256,10 +1335,14 @@ async function verify(job) {
   globalThis.__fastAnythingOriginal = (fn) => {
     handed = fn;
   };
+  let originalError = null; // why the original isn't there: no edge cases, and no timing against it
   try {
     const mod = await import(pathToFileURL(job.module_file).href);
     original = handed ?? mod[job.func] ?? mod.default?.[job.func] ?? null;
-  } catch {}
+    if (typeof original !== "function") originalError = job.func + " isn't exported by " + job.module_file;
+  } catch (e) {
+    originalError = String(e).slice(0, 300);
+  }
 
   const cases = readFileSync(job.cases, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
   const recorded = cases.length;
@@ -1268,6 +1351,7 @@ async function verify(job) {
   const derived = typeof original === "function" ? derive(original, visible, job.derive_budget ?? 3, job.derive_limit ?? 200) : [];
   cases.push(...derived);
   const report = { total: cases.length, derived: derived.length, edges: derived.filter((c) => c.derived === "edge").length, passed: 0, failed: 0, failures: [] };
+  if (originalError) report.original_error = originalError;
   const calls = [];
   cases.forEach((c, i) => {
     const args = dec(c.args);

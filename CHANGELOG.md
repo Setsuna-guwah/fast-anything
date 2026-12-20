@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.2-java21.1
+
+Merge upstream 1.8.2 while retaining Java 21, offline profiles, JAR replay and Forge Mixins.
+
 ## 1.5.0-java21.1
 
 A fork of 1.5.0 for Java 21 and for Java that fast-anything doesn't launch itself (a modded Forge server).
@@ -17,6 +21,73 @@ A fork of 1.5.0 for Java 21 and for Java that fast-anything doesn't launch itsel
   `FAST_ANYTHING_LIB_DIR` points the bridge at the library on another machine.
 - **`port --use-crate DIR`**: the port calls an existing Rust crate, so `verify` checks that crate against the Java
   original (Ferrocraft's own Rust against vanilla).
+
+## 1.8.2
+
+- `report`: pipes in function IDs are escaped in Markdown tables, so a generic or union type no longer breaks the table (#217).
+- New logo: the F mark, a custom wordmark and the brand colours.
+- The README points to the official site under Install.
+
+## 1.8.1
+
+A code-review sweep over every backend: 49 verified fixes, each with a regression test.
+
+- Python: calls the tool makes to the original on made-up inputs are time-limited, so a hanging function can't stall `port` or `verify`. A recursive or self-referential value, or a string with lone surrogates, drops only that call from the recording. NumPy scalars keep their dtype, and NaN or inf record as valid JSON. Returned dicts scaffold as `PyDict` and `bytearray` as `Cow<[u8]>`. Functions wrapped by a decorator such as `lru_cache` are blocked, since the port would replace the decorator. The interpreter query reads UTF-8, so a user folder with accents works.
+- Node: `describe` finds the right body for multi-line arrows and for functions whose return type is an object type. `verify` passes the app's `--require`, `--import` and `--loader` flags to the runner, and says why the original failed to load. The recorder keeps within a 64 MB budget. `BigInt`, typed arrays, `Set` and `Map` compare strictly, and NaN, Infinity and -0 inside typed arrays are recorded. Destructured parameters compile.
+- C and C++: a multi-line `#define` in a CRLF file no longer leaks into the next function, non-ASCII bytes in a signature no longer break the parser, `long` is 32-bit on Windows, nested, `inline` and anonymous namespaces are bridged, and the bridge loads a port from a path with non-ASCII characters.
+- Java and Kotlin: JFR samples keep 64 frames, so callers deep above the leaf are credited. JFR options with spaces are passed as separate arguments. Kotlin string and char literals, and `fun interface`, no longer confuse the parser. A non-ASCII comment after the release version no longer panics. Java `!`, `~` and unary minus are no longer counted as writes.
+- Go: package state declared in other files is seen, helpers in sibling files show up as calls, files mode passes absolute paths, `_` parameters are named by position, replay has a time limit, and the profile ranking is linear instead of quadratic.
+- C#, PowerShell and Swift: C# overloads are told apart. PowerShell reports a failed native command mid-script correctly. The C# bridge tracks call frames per thread. The Swift bridge is per port and its timing is per thread.
+- PHP, Ruby and R: PHP finds sources across the project root (skipping `vendor`, `node_modules` and the like). Ruby methods are keyed by their definition line, so two methods with one name stay apart. Ruby handles `-C`, `-I` and `-r`, and snapshots string arguments at call time.
+- CLI, MCP and Android: `adb` output no longer mixes stderr into results, the MCP server honors `-C`, tool arguments are validated, and `scan --duration` rejects zero, NaN and absurd values.
+- CI and docs: the release workflow has a `verify-tag` job, and publishing needs it: the tag must match `Cargo.toml`, both plugin manifests, the npm package and a `## <version>` heading in this file. SKILL.md now covers Swift and CUDA and the `src/port.rs` layout.
+- `port` and `go` pick, among overloads that share an id, the one worth porting instead of the first listed (a delegating `work(n)` over the hot `work(n, mod)`); an overload that calls its sibling now covers it, and `go` ports each id once.
+- Ids that differ only by case or punctuation (`work` and `Work`, `a_b.f` and `a.b_f`) no longer overwrite each other's crate, recordings and library: when a new port's folder or extension name is already taken by another port, it gets a short tag of its exact id. Every other name is what it has always been, so existing ports and hand-written ones keep working. Java, Kotlin, C#, PHP, Go and C-family ports whose bridge files would still collide say so instead of overwriting.
+- `scan --duration` no longer waits for a helper process the app left running that still holds its output pipes: it returns about two seconds after the app ends.
+- `--agent`: the log tail is shown even when the agent wrote it in the console's code page, and an agent that exits before reading its prompt is reported by its exit status instead of a broken pipe.
+- A `.fast/state.json` that can't be parsed now says how to recover; `scan` moves it aside to `state.json.bad` and starts over, and `clean --all` removes `.fast`. A state without the scan command no longer panics `port`.
+
+## 1.8.0
+
+- `scan`: a function is marked "port it" only when its own code (plus the helpers a port would cover) takes at least 2% of the run. Functions whose time is in callees or I/O now say "time is in callees/I/O" instead of "port it".
+- `scan --keep-failed` (Python): rank the profile of an app or test suite that exits non-zero or raises, with a note that the run failed. Without it, a failing run still aborts the scan.
+- Python: a hotspot that takes and returns the same dataclass or NamedTuple no longer scaffolds an uncompilable PyO3 return type (#209).
+- Python: the port brief warns about `str.split()` splitting on the four extra whitespace characters U+001C to U+001F and `round()` rounding ties to even (#213).
+- C and C++: functions with the brace on its own line or a multi-line signature keep their full signature and line (#210).
+- Scaffolds escape `crate`, `self`, `super` and Rust 2024 keywords in generated identifiers (#211).
+- `scan`, `port` and `record` no longer abort when the project path holds the search-path separator (`:` on Unix, `;` on Windows): multiprocessing workers just aren't hooked, with a warning. `--keep-failed` no longer calls a clean `sys.exit(0)` a failure (#212).
+
+Thanks @nasif-naseef, @aidless, @brixtonpham and @Sinfinal.
+
+## 1.7.0
+
+- Swift 6+ support for SwiftPM executable products and macOS Xcode app schemes. Scan, record, verify and benchmark deterministic Swift functions, then restore the original sources with `disable`. (#198)
+- CUDA host profiling and verified Rust ports for deterministic host functions in nvcc builds. Use `cuda-trace` to capture kernel launches, transfers and CUDA API activity with Nsight Systems. (#197)
+- Experimental `cuda-device` builds a GPU module by linking explicit Rust device code into a CUDA kernel wrapper. The example compares the original and Rust implementations on the GPU.
+- The Codex agent preset now uses `--sandbox workspace-write`. (#206, #207)
+- Preserve C and C++ link argument order, restore source files byte for byte, and protect temporary source edits when multiple runs use the same project.
+
+Thanks @mohitkap12-a11y, @KiaroSama and @Phat0101.
+
+## 1.6.0
+
+- New `check` command for CI: verify enabled ports, compare whole-app output and paired timings, and emit a Markdown or JSON verdict. Set `--max-slowdown` to a percentage budget. Bench results now retain the individual wall-time samples.
+- Recording large calls: holdout selection skips unused argument and result values during JSON decoding.
+- Python: scaffold positional and keyword variadics (#203). Keep the original shape of zero-dimensional NumPy arrays (#204); re-record affected inputs to repair old recordings.
+- Android reports now include captures in nested output directories (#205).
+
+Thanks @Raktim94 and @shiaho777.
+
+## 1.5.1
+
+Fixes from the issue tracker.
+
+- Python: `scan -C` finds the project's files when the directory is a symbolic link (#199, #202).
+- Bun, Node, Deno: a function with a parameter typed from a runtime module (`Database` from `bun:sqlite`, `Stats` from `node:fs`) is blocked in `scan` with "takes Database from bun:sqlite, which isn't plain data" instead of being recommended and then rejected by `port` (#200).
+- A helper that a portable caller covers is now labelled "covered by X" in `scan`, `status` and the report, not "ported inside X": a Rust caller may still call the original helper (#201).
+- Test: the too-cheap-to-time test no longer flips at the threshold on macOS (#196).
+
+Thanks @viwe-monai and @coygeek. Swift (#198) and the roadmap's excluded languages (#197) stay on the roadmap, see docs/LANGUAGES.md.
 
 ## 1.5.0
 

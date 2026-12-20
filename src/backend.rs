@@ -4,7 +4,7 @@
 use crate::hotspot::Hotspot;
 use crate::state::{Ctx, Port, Verify};
 use crate::util::{combined, output, tail};
-use crate::{cfamily, csharp, golang, java, kotlin, node, php, powershell, python, r, ruby};
+use crate::{cfamily, csharp, golang, java, kotlin, node, php, powershell, python, r, ruby, swift};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -23,6 +23,8 @@ pub enum Lang {
     Php,
     C,
     Cpp,
+    Cuda,
+    Swift,
     #[serde(rename = "csharp")]
     CSharp,
     R,
@@ -95,13 +97,15 @@ impl Lang {
             Ok(Lang::R)
         } else if powershell::is_powershell(program) {
             Ok(Lang::PowerShell)
+        } else if swift::is_swift(program) {
+            Ok(Lang::Swift)
         } else if let Some(lang) = cfamily::detect(program) {
             Ok(lang)
         } else if let Some(hint) = wrapper_hint(program) {
             bail!("{hint}")
         } else {
             bail!(
-                "fast-anything speaks Python, Node.js (JavaScript/TypeScript), Ruby, Java, Go, PHP, C, C++, C#, R and PowerShell (see  fast-anything languages). Start the command with one of them:\n    fast-anything scan -- python app.py\n    fast-anything scan -- node app.js  (or bun app.ts, deno run -A app.ts)\n    fast-anything scan -- ruby app.rb\n    fast-anything scan -- java App.java\n    fast-anything scan -- go run .\n    fast-anything scan -- php app.php\n    fast-anything scan -- clang -O2 main.c  (or gcc, g++, clang++, icpx)\n    fast-anything scan -- dotnet run -c Release\n    fast-anything scan -- Rscript app.R\n    fast-anything scan -- pwsh app.ps1"
+                "fast-anything speaks Python, Node.js (JavaScript/TypeScript), Ruby, Java, Go, PHP, C, C++, C#, R, PowerShell, Swift and CUDA host code (see  fast-anything languages). Start the command with one of them:\n    fast-anything scan -- python app.py\n    fast-anything scan -- node app.js  (or bun app.ts, deno run -A app.ts)\n    fast-anything scan -- ruby app.rb\n    fast-anything scan -- java App.java\n    fast-anything scan -- go run .\n    fast-anything scan -- php app.php\n    fast-anything scan -- clang -O2 main.c  (or gcc, g++, clang++, icpx)\n    fast-anything scan -- dotnet run -c Release\n    fast-anything scan -- Rscript app.R\n    fast-anything scan -- pwsh app.ps1\n    fast-anything scan -- swift run -c release PRODUCT\n    fast-anything scan -- nvcc -O2 -std=c++17 app.cu"
             )
         }
     }
@@ -116,10 +120,21 @@ impl Lang {
                 | Lang::Php
                 | Lang::C
                 | Lang::Cpp
+                | Lang::Cuda
+                | Lang::Swift
                 | Lang::CSharp
                 | Lang::Kotlin
                 | Lang::R
                 | Lang::PowerShell
+        )
+    }
+
+    /// Writes bridge files or classes next to the original source whose names come from `util::slug` of the
+    /// port's id, so ids that slug alike would overwrite each other's.
+    pub fn names_bridge_by_slug(self) -> bool {
+        matches!(
+            self,
+            Lang::Java | Lang::Kotlin | Lang::CSharp | Lang::Php | Lang::Go | Lang::C | Lang::Cpp | Lang::Cuda
         )
     }
 
@@ -133,6 +148,8 @@ impl Lang {
             Lang::Php => "PHP",
             Lang::C => "C",
             Lang::Cpp => "C++",
+            Lang::Cuda => "CUDA",
+            Lang::Swift => "Swift",
             Lang::CSharp => "C#",
             Lang::R => "R",
             Lang::Kotlin => "Kotlin",
@@ -148,7 +165,8 @@ impl Lang {
             Lang::Java => java::resolve(program, root),
             Lang::Go => golang::resolve(program, root),
             Lang::Php => php::resolve(program, root),
-            Lang::C | Lang::Cpp => cfamily::resolve(program, root),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::resolve(program, root),
+            Lang::Swift => swift::resolve(program, args, root),
             Lang::CSharp => csharp::resolve(program, root),
             Lang::R => r::resolve(program, root),
             Lang::Kotlin => java::resolve(program, root),
@@ -172,19 +190,34 @@ impl Lang {
                 | Lang::Cpp
                 | Lang::CSharp
                 | Lang::PowerShell
+                | Lang::Swift
         ) || (self == Lang::R && cfg!(unix))
     }
 
+    /// Whether  scan --keep-failed  can rank a run that exited non-zero.
+    pub fn supports_keep_failed(self) -> bool {
+        self == Lang::Python
+    }
+
     /// `duration` (see stops_after_duration): stop the app after that many seconds.
-    pub fn profile(self, ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> Result<Profile> {
+    /// `keep_failed` (Python only, see supports_keep_failed): keep the profile of a run that failed.
+    pub fn profile(
+        self,
+        ctx: &Ctx,
+        exe: &str,
+        args: &[String],
+        duration: Option<f64>,
+        keep_failed: bool,
+    ) -> Result<Profile> {
         match self {
-            Lang::Python => python::profile(ctx, exe, args, duration),
+            Lang::Python => python::profile(ctx, exe, args, duration, keep_failed),
             Lang::Node => node::profile(ctx, exe, args, duration),
             Lang::Ruby => ruby::profile(ctx, exe, args, duration),
             Lang::Java => java::profile(ctx, exe, args, duration),
             Lang::Go => golang::profile(ctx, exe, args, duration),
             Lang::Php => php::profile(ctx, exe, args, duration),
-            Lang::C | Lang::Cpp => cfamily::profile(ctx, exe, args, self, duration),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::profile(ctx, exe, args, self, duration),
+            Lang::Swift => swift::profile(ctx, exe, args, duration),
             Lang::CSharp => csharp::profile(ctx, exe, args, duration),
             Lang::R => r::profile(ctx, exe, args, duration),
             Lang::Kotlin => kotlin::profile(ctx, exe, args, duration),
@@ -208,7 +241,8 @@ impl Lang {
             Lang::Java => java::record(ctx, exe, args, hs, out, limit),
             Lang::Go => golang::record(ctx, exe, args, hs, out, limit),
             Lang::Php => php::record(ctx, exe, args, hs, out, limit),
-            Lang::C | Lang::Cpp => cfamily::record(ctx, exe, args, hs, out, self),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::record(ctx, exe, args, hs, out, self),
+            Lang::Swift => swift::record(ctx, exe, args, hs, out, limit),
             Lang::CSharp => csharp::record(ctx, exe, args, hs, out, limit),
             Lang::R => r::record(ctx, exe, args, hs, out, limit),
             Lang::Kotlin => kotlin::record(ctx, exe, args, hs, out, limit),
@@ -224,7 +258,8 @@ impl Lang {
             Lang::Java => java::scaffold(ctx, hs, helpers, port),
             Lang::Go => golang::scaffold(ctx, hs, helpers, port),
             Lang::Php => php::scaffold(ctx, hs, helpers, port),
-            Lang::C | Lang::Cpp => cfamily::scaffold(ctx, hs, helpers, port),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::scaffold(ctx, hs, helpers, port),
+            Lang::Swift => swift::scaffold(ctx, hs, helpers, port),
             Lang::CSharp => csharp::scaffold(ctx, hs, helpers, port),
             Lang::R => r::scaffold(ctx, hs, helpers, port),
             Lang::Kotlin => kotlin::scaffold(ctx, hs, helpers, port),
@@ -240,7 +275,8 @@ impl Lang {
             Lang::Java => java::verify(ctx, port),
             Lang::Go => golang::verify(ctx, port),
             Lang::Php => php::verify(ctx, port),
-            Lang::C | Lang::Cpp => cfamily::verify(ctx, port),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::verify(ctx, port),
+            Lang::Swift => swift::verify(ctx, port),
             Lang::CSharp => csharp::verify(ctx, port),
             Lang::R => r::verify(ctx, port),
             Lang::Kotlin => kotlin::verify(ctx, port),
@@ -256,7 +292,8 @@ impl Lang {
             Lang::Java => java::enable(ctx, port),
             Lang::Go => golang::enable(ctx, port),
             Lang::Php => php::enable(ctx, port),
-            Lang::C | Lang::Cpp => cfamily::enable(ctx, port),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::enable(ctx, port),
+            Lang::Swift => swift::enable(ctx, port),
             Lang::CSharp => csharp::enable(ctx, port),
             Lang::R => r::enable(ctx, port),
             Lang::Kotlin => kotlin::enable(ctx, port),
@@ -272,7 +309,8 @@ impl Lang {
             Lang::Java => java::disable(ctx, port),
             Lang::Go => golang::disable(ctx, port),
             Lang::Php => php::disable(ctx, port),
-            Lang::C | Lang::Cpp => cfamily::disable(ctx, port),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::disable(ctx, port),
+            Lang::Swift => swift::disable(ctx, port),
             Lang::CSharp => csharp::disable(ctx, port),
             Lang::R => r::disable(ctx, port),
             Lang::Kotlin => kotlin::disable(ctx, port),
@@ -287,7 +325,8 @@ impl Lang {
             Lang::Python => python::bench_command(ctx, exe),
             Lang::Go => golang::bench_command(ctx, exe),
             Lang::Java | Lang::Kotlin => java::bench_command(ctx, exe),
-            Lang::C | Lang::Cpp => cfamily::bench_command(ctx, exe),
+            Lang::C | Lang::Cpp | Lang::Cuda => cfamily::bench_command(ctx, exe),
+            Lang::Swift => swift::bench_command(ctx, exe),
             Lang::CSharp => csharp::bench_command(ctx, exe),
             _ => Ok((exe.to_string(), ctx.state.command[1..].to_vec())),
         }
@@ -313,6 +352,8 @@ impl Lang {
             | Lang::Php
             | Lang::C
             | Lang::Cpp
+            | Lang::Cuda
+            | Lang::Swift
             | Lang::CSharp
             | Lang::Kotlin
             | Lang::R
@@ -329,6 +370,19 @@ fn held(k: usize) -> bool {
     k % 5 == 4
 }
 
+// Only the presence of the top-level derived key matters. Skip potentially large
+// arrays and strings in args/result without allocating a JSON tree for them.
+#[derive(Deserialize)]
+struct CaseKind {
+    #[serde(default, deserialize_with = "present")]
+    derived: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de)?;
+    Ok(true)
+}
+
 /// Move every 5th recorded call (derived and edge cases stay) from the crate's recordings to
 /// `holdout`, outside the crate folder: the agent writing the port never sees them, so a port that
 /// special-cases the calls it was shown fails verify. Fewer than 5 recorded calls hold none back.
@@ -342,7 +396,7 @@ pub fn hold_out(recordings: &Path, holdout: &Path) -> Result<usize> {
     let lines: Vec<(&str, bool)> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| (l, serde_json::from_str::<serde_json::Value>(l).is_ok_and(|c| c.get("derived").is_none())))
+        .map(|l| (l, serde_json::from_str::<CaseKind>(l).is_ok_and(|c| !c.derived)))
         .collect();
     if lines.iter().filter(|(_, recorded)| *recorded).count() < 5 {
         return Ok(0);
@@ -514,6 +568,14 @@ pub fn source_hash(dir: &Path) -> Result<String> {
 
 pub fn markers(comment: &str, id: &str) -> (String, String) {
     (format!("{comment} >>> fast-anything: {id} >>>"), format!("{comment} <<< fast-anything: {id} <<<"))
+}
+
+pub const OWNED_LINE_BREAK: &str = "// fast-anything owns the line break before this block";
+
+pub fn splice_marked(id: &str, body: &str, nl: &str) -> String {
+    let (begin, end) = markers("//", id);
+    let body = body.lines().collect::<Vec<_>>().join(nl);
+    format!("{nl}{begin}{nl}{OWNED_LINE_BREAK}{nl}{body}{nl}{end}{nl}")
 }
 
 fn newline(text: &str) -> &'static str {

@@ -53,7 +53,8 @@ fn in_kotlin_sources(p: &Path) -> bool {
 // ------------------------------------------------------------------ reading Kotlin
 
 /// The source with comments, strings and char literals blanked out (same length, newlines kept),
-/// so braces, parentheses and keywords can be found by scanning.
+/// so braces, parentheses and keywords can be found by scanning. A literal keeps its quotes, so a
+/// line that ends with one still ends with something (`= c == 'a'` doesn't end with `==`).
 fn code_only(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -88,6 +89,11 @@ fn code_only(src: &str) -> String {
             if *c != b'\n' {
                 *c = b' ';
             }
+        }
+        // a terminated literal keeps its quotes (a comment, or a literal the file ends in, doesn't)
+        if (b[i] == b'"' || b[i] == b'\'') && end - i >= 2 && b[end - 1] == b[i] {
+            out[i] = b[i];
+            out[end - 1] = b[i];
         }
         i = end;
     }
@@ -402,6 +408,11 @@ fn describe_file(path: &Path) -> Vec<Method> {
                     let mut j = i + 3;
                     while j < c.len() && c[j].is_ascii_whitespace() {
                         j += 1;
+                    }
+                    // `fun interface Validator {` declares a type, not a function
+                    if word_at(c, j, "interface") {
+                        i += 3;
+                        continue;
                     }
                     let generic = c.get(j) == Some(&b'<');
                     if generic {
@@ -1035,6 +1046,38 @@ mod tests {
         );
         let named = describe_text("tools.kt", "@file:JvmName(\"Tools\")\npackage demo\nfun one(): Int { return 1 }\n");
         assert_eq!(named[0].class, "demo.Tools");
+    }
+
+    #[test]
+    fn an_expression_body_that_ends_in_a_literal_ends_there() {
+        let text = "package demo\n\n\
+                    fun isVowel(c: Char): Boolean = c == 'a' || c == 'e' || c == 'u'\n\n\
+                    fun greet(name: String): String = \"Hello, \" + name + \"!\"\n\n\
+                    fun orElse(s: String?): String = s ?: \"x\"\n\n\
+                    fun lit(): String = \"lit\"\n\n\
+                    fun raw(): String = \"\"\"a\"b\"\"\"\n\n\
+                    fun main() { println(\"hi\") }\n";
+        let ms = describe_text("lits.kt", text);
+        let lines: Vec<(&str, u32, u32)> = ms.iter().map(|m| (m.name.as_str(), m.line, m.end_line)).collect();
+        assert_eq!(
+            lines,
+            [("isVowel", 3, 3), ("greet", 5, 5), ("orElse", 7, 7), ("lit", 9, 9), ("raw", 11, 11), ("main", 13, 13)]
+        );
+        for m in ms.iter().filter(|m| m.name != "main") {
+            // none of them reaches into main: no I/O blocker, no call to it, and its own source
+            assert!(m.blockers.iter().all(|b| !b.contains("I/O")), "{}: {:?}", m.name, m.blockers);
+            assert!(m.calls.is_empty() && !m.source.contains("main"), "{}: {:?} {}", m.name, m.calls, m.source);
+        }
+    }
+
+    #[test]
+    fn a_fun_interface_doesnt_hide_the_functions_after_it() {
+        let text = "package demo\n\nfun interface Validator {\n    fun validate(x: Int): Boolean\n}\n\n\
+                    fun first(x: Int): Int {\n    return x + 1\n}\n\nfun second(x: Int): Int {\n    return x * 2\n}\n";
+        let ms = describe_text("iface.kt", text);
+        let names: Vec<&str> = ms.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        assert_eq!((ms[0].line, ms[1].line), (7, 11));
     }
 
     #[test]

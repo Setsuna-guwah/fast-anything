@@ -15,6 +15,14 @@ use std::time::Duration;
 /// Where the capture is written on the device while it records.
 const ON_DEVICE: &str = "/data/local/tmp/fast-anything-perf.data";
 pub const DEFAULT_SECONDS: f64 = 10.0;
+/// The longest --duration accepted (a day): a huge value would otherwise overflow the Duration the
+/// backends add their grace period to.
+pub const MAX_SECONDS: f64 = 86_400.0;
+
+/// A --duration: seconds, more than 0 and at most a day.
+pub fn valid_seconds(s: f64) -> bool {
+    s.is_finite() && s > 0.0 && s <= MAX_SECONDS
+}
 
 pub struct Options {
     pub package: String,
@@ -90,10 +98,21 @@ impl Adb {
     fn run(&self, args: &[&str]) -> Result<String> {
         let (out, _) =
             util::output_for(&mut self.command(args), "adb", Some(Duration::from_secs(600)), Duration::ZERO)?;
-        let text = util::combined(&out);
-        ensure!(out.status.success(), "adb {} failed:\n{}", args.join(" "), util::tail(&text, 20));
-        Ok(text)
+        adb_text(&out, args)
     }
+}
+
+/// What adb printed on stdout when it succeeded. Its own chatter ("* daemon not running; starting now
+/// at tcp:5037", a version-mismatch restart) goes to stderr and must not leak into the answer; stderr
+/// only explains a failure.
+fn adb_text(out: &std::process::Output, args: &[&str]) -> Result<String> {
+    ensure!(out.status.success(), "adb {} failed:\n{}", args.join(" "), util::tail(&util::combined(out), 20));
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The last non-empty line: an adb that merges its daemon banner into stdout still ends with the answer.
+fn last_line(text: &str) -> &str {
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default()
 }
 
 impl Device for Adb {
@@ -109,8 +128,9 @@ impl Device for Adb {
 
     fn serial(&self) -> Result<String> {
         let state = self.run(&["get-state"]).context("no Android device is ready: connect one with USB debugging on (adb devices lists it), and pick one with --device when there are several")?;
-        ensure!(state.trim() == "device", "the device is {}: unlock it and accept USB debugging", state.trim());
-        Ok(self.run(&["get-serialno"])?.trim().to_string())
+        let state = last_line(&state);
+        ensure!(state == "device", "the device is {state}: unlock it and accept USB debugging");
+        Ok(last_line(&self.run(&["get-serialno"])?).to_string())
     }
 }
 
@@ -234,7 +254,7 @@ fn prop(dev: &dyn Device, name: &str) -> Option<String> {
 }
 
 pub fn scan(root: &Path, opts: &Options) -> Result<ScanOut> {
-    ensure!(opts.seconds.is_finite() && opts.seconds > 0.0, "--duration takes a number of seconds, e.g. --duration 10");
+    ensure!(valid_seconds(opts.seconds), "--duration takes a number of seconds (up to 86400), e.g. --duration 10");
     let adb = Adb::find(opts.device.clone())?;
     scan_on(&adb, root, opts)
 }
@@ -414,6 +434,46 @@ Children  Self    Sample  Symbol
         fn serial(&self) -> Result<String> {
             Ok("DM9X8".into())
         }
+    }
+
+    fn finished(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(code << 8);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(code as u32);
+        std::process::Output { status, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn adbs_daemon_banner_on_stderr_does_not_pollute_the_answer() {
+        // the first call after the adb server was down: the banner is on stderr, the state on stdout
+        let banner = "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n";
+        let state = adb_text(&finished(0, "device\n", banner), &["get-state"]).unwrap();
+        assert_eq!(last_line(&state), "device");
+        assert_eq!(state.trim(), "device", "stdout only");
+        let props = adb_text(&finished(0, "22041216G\r\n", banner), &["shell", "getprop", "ro.product.model"]).unwrap();
+        assert_eq!(props.trim(), "22041216G");
+
+        // an adb that prints the banner on stdout still ends with the answer
+        let merged = format!("{banner}device\r\n");
+        assert_eq!(last_line(&merged), "device");
+        assert_eq!(last_line("\n  \n"), "");
+        assert_eq!(last_line("DM9X8\n\n"), "DM9X8");
+
+        // a failure keeps both streams, so the reason isn't lost
+        let err = adb_text(&finished(1, "", "error: no devices/emulators found\n"), &["get-state"]).unwrap_err();
+        assert!(err.to_string().contains("adb get-state failed") && err.to_string().contains("no devices"), "{err}");
+    }
+
+    #[test]
+    fn a_duration_is_bounded() {
+        assert!(valid_seconds(10.0) && valid_seconds(MAX_SECONDS));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e300, MAX_SECONDS + 1.0] {
+            assert!(!valid_seconds(bad), "{bad}");
+        }
+        let opts = Options { package: "com.example.app".into(), device: None, seconds: 1e300 };
+        let err = scan(Path::new("."), &opts).unwrap_err();
+        assert!(err.to_string().contains("--duration takes a number of seconds"), "{err}");
     }
 
     #[test]

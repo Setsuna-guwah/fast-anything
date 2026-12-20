@@ -191,11 +191,9 @@ func fastAnythingRecEnc(b *strings.Builder, v reflect.Value) error {
 			b.WriteString(fastAnythingRecFloatTag(f))
 			return nil
 		}
-		bits := 64
-		if v.Kind() == reflect.Float32 {
-			bits = 32
-		}
-		s := strconv.FormatFloat(f, 'g', -1, bits)
+		// a float32 is written as the float64 it widens to (0.1f becomes 0.10000000149011612): that is how a
+		// Rust f32 comes back in the port's reply, and the check compares numbers, not what they print as
+		s := strconv.FormatFloat(f, 'g', -1, 64)
 		if !strings.ContainsAny(s, ".e") {
 			s += ".0"
 		}

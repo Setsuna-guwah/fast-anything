@@ -1,13 +1,30 @@
 //! Small helpers: paths, processes, number formatting.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `std::env::join_paths` for PYTHONPATH, DOTNET_STARTUP_HOOKS and the like, but an entry holding the
+/// separator (`:` on Unix, `;` on Windows, where join_paths would quote it and Python wouldn't unquote it)
+/// is an error that names it.
+pub fn join_search_path(paths: impl IntoIterator<Item = PathBuf>) -> Result<OsString> {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    for p in &paths {
+        let s = p.to_string_lossy();
+        if let Some(c) = s.chars().find(|&c| c == sep || (cfg!(windows) && c == '"')) {
+            return Err(anyhow!("`{s}` can't go on a search path: it contains `{c}`"));
+        }
+    }
+    Ok(std::env::join_paths(&paths)?)
 }
 
 /// Path from directory from to to, both absolute.
@@ -38,6 +55,39 @@ pub fn forward_slashes(p: &Path) -> String {
 /// A name safe for Rust crates and Python modules.
 pub fn slug(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+/// Eight hex digits that follow `text` exactly (FNV-1a, folded to 32 bits). `slug` folds case and punctuation
+/// together, so names made from it alone can collide: this tells the originals apart.
+pub fn tag(text: &str) -> String {
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{:08x}", (h ^ (h >> 32)) & 0xffff_ffff)
+}
+
+/// Strict and reserved Rust 2024 keywords that are valid after `r#`.
+const RAWABLE_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn", "else", "enum",
+    "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move",
+    "mut", "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// Escape a sanitized ASCII identifier so it is a valid Rust 2024 identifier.
+/// `crate`, `self`, `super`, and `Self` cannot be raw identifiers (`r#...`), so they take a trailing `_`.
+pub fn rust_ident(s: &str) -> String {
+    if s.is_empty() {
+        "_arg".into()
+    } else if s == "_" {
+        "__".into()
+    } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{s}")
+    } else if matches!(s, "crate" | "self" | "super" | "Self") {
+        format!("{s}_")
+    } else if RAWABLE_KEYWORDS.contains(&s) {
+        format!("r#{s}")
+    } else {
+        s.to_string()
+    }
 }
 
 /// Non-blank lines in a file, 0 if it can't be read.
@@ -83,16 +133,23 @@ pub fn output_stopping(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("couldn't start {what} ({})", cmd.get_program().to_string_lossy()))?;
-    fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    /// Copies what `r` yields into `sink` as it arrives, so a reader still blocked later has left what it got.
+    fn drain<R: Read + Send + 'static>(r: Option<R>, sink: Arc<Mutex<Vec<u8>>>) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
+            let Some(mut r) = r else { return };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sink.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
             }
-            buf
         })
     }
-    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let (out_buf, err_buf) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let readers = [drain(child.stdout.take(), out_buf.clone()), drain(child.stderr.take(), err_buf.clone())];
     let started = Instant::now();
     let mut asked: Option<(Instant, bool)> = None;
     let status = loop {
@@ -109,9 +166,19 @@ pub fn output_stopping(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() };
+    // A grandchild that inherited the pipes keeps them open after the app is gone, and its output isn't the app's:
+    // wait a moment for the rest of what the app wrote, then take what there is and let the readers go.
+    let until = Instant::now() + PIPE_GRACE;
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let take = |buf: &Mutex<Vec<u8>>| std::mem::take(&mut *buf.lock().unwrap_or_else(PoisonError::into_inner));
+    let out = Output { status, stdout: take(&out_buf), stderr: take(&err_buf) };
     Ok((out, asked.is_some()))
 }
+
+/// How long output_stopping waits for the pipes to close once the app has ended.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 /// Ask a process to close the way a user would. False if it can't be asked (a console app on Windows).
 fn ask_to_close(pid: u32, signal: &str) -> bool {
@@ -206,6 +273,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_search_path_entry_with_the_separator_is_named_in_the_error() {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let ok = join_search_path([PathBuf::from("a"), PathBuf::from("b")]).unwrap();
+        assert_eq!(std::env::split_paths(&ok).count(), 2);
+        let err = join_search_path([PathBuf::from("a"), PathBuf::from(format!("x{sep}y"))]).unwrap_err().to_string();
+        assert!(err.contains(&format!("x{sep}y")) && err.contains("can't go on a search path"), "{err}");
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_hold_up_the_result() {
+        // the app prints and exits, but leaves a process behind that inherited its stdout and stderr
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo hi & start /B ping -n 20 127.0.0.1 > nul"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hi; sleep 20 &"]);
+            c
+        };
+        let started = Instant::now();
+        let (out, stopped) = output_stopping(
+            &mut cmd,
+            "the test app",
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(1),
+            "TERM",
+            || true,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15), "waited for the grandchild: {:?}", started.elapsed());
+        assert!(!stopped && out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hi"), "{:?}", out.stdout);
+    }
+
+    #[test]
+    fn output_stopping_keeps_everything_a_finished_app_wrote() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo out & echo err 1>&2"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo out; echo err >&2"]);
+            c
+        };
+        let (out, stopped) = output_stopping(
+            &mut cmd,
+            "the test app",
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(1),
+            "TERM",
+            || true,
+        )
+        .unwrap();
+        assert!(!stopped);
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("out"), "{:?}", out.stdout);
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("err"), "{:?}", out.stderr);
+    }
+
+    #[test]
+    fn tags_tell_apart_what_slugs_fold_together() {
+        assert_eq!(tag("app.py:work"), tag("app.py:work"));
+        assert_eq!(tag("app.py:work").len(), 8);
+        assert!(tag("x").bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        for (a, b) in [("app.py:work", "app.py:Work"), ("a_b.f", "a.b_f"), ("Parse", "parse"), ("m.f-1", "m.f_1")] {
+            assert_eq!(slug(a), slug(b), "{a} and {b} slug alike");
+            assert_ne!(tag(a), tag(b), "{a} and {b}");
+        }
+    }
+
+    #[test]
     fn relative_paths() {
         let r = relative(Path::new("/a/b/c"), Path::new("/a/.fast/lib"));
         assert_eq!(forward_slashes(&r), "../../.fast/lib");
@@ -238,5 +377,49 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(20_783 * 86_400 + 18 * 3600 + 40 * 60 + 5), "2026-11-26T18:40:05Z");
         assert!(now_utc().unwrap().starts_with(&today));
+    }
+
+    #[test]
+    fn rust_ident_compiles_for_all_rust_2024_keywords() {
+        assert_eq!(rust_ident("crate"), "crate_");
+        assert_eq!(rust_ident("self"), "self_");
+        assert_eq!(rust_ident("super"), "super_");
+        assert_eq!(rust_ident("Self"), "Self_");
+        assert_eq!(rust_ident("_"), "__");
+        assert_eq!(rust_ident("1st"), "_1st");
+        assert_eq!(rust_ident(""), "_arg");
+        assert_eq!(rust_ident("normal"), "normal");
+        assert_eq!(rust_ident("type"), "r#type");
+        assert_eq!(rust_ident("gen"), "r#gen");
+
+        // Compile every keyword (both rawable and non-rawable) as a fn name and param under Rust 2024.
+        let mut src = String::from("#![allow(non_snake_case, unused_variables, dead_code)]\n");
+        for (i, kw) in
+            RAWABLE_KEYWORDS.iter().copied().chain(["crate", "self", "super", "Self", "_", "1st", ""]).enumerate()
+        {
+            let id = rust_ident(kw);
+            src.push_str(&format!("pub fn f_{i}({id}: i64) -> i64 {{ {id} }}\n"));
+            if !kw.is_empty() && kw != "_" && kw != "1st" {
+                src.push_str(&format!("pub mod m_{i} {{ pub fn {id}() {{}} }}\n"));
+            }
+        }
+        let mut child = Command::new("rustc")
+            .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "-o"])
+            .arg(std::env::temp_dir().join(format!("fa-rust-ident-{}.rmeta", std::process::id())))
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rustc must run");
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(src.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("fa-rust-ident-{}.rmeta", std::process::id())));
+        assert!(
+            out.status.success(),
+            "rustc rejected generated identifiers:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

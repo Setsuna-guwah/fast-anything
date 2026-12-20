@@ -5,7 +5,7 @@ use crate::backend::{self, Profile, Recording};
 use crate::hotspot::Hotspot;
 use crate::python::DISABLE_ENV;
 use crate::state::{Ctx, Port, Verify};
-use crate::util::{combined, forward_slashes, output, relative, slug, tail};
+use crate::util::{combined, forward_slashes, output, relative, rust_ident, slug, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
@@ -100,15 +100,16 @@ pub fn resolve(program: &str, root: &Path) -> Result<String> {
     Ok(exe)
 }
 
+/// Options of the command that take their value as the next argument.
+const VALUE_FLAGS: &[&str] =
+    &["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"];
+
 /// The script in "node [flags] script.js args" (or "bun run ...", "deno run ...").
 fn entry(args: &[String]) -> Option<&String> {
     let args = if args.first().is_some_and(|a| a == "run") { &args[1..] } else { args };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if matches!(
-            a.as_str(),
-            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "-C" | "--conditions"
-        ) {
+        if VALUE_FLAGS.contains(&a.as_str()) {
             it.next();
         } else if !a.starts_with('-') {
             return Some(a);
@@ -117,7 +118,35 @@ fn entry(args: &[String]) -> Option<&String> {
     None
 }
 
-fn runner(ctx: &Ctx, node: &str, mode: &str, job: Value) -> Result<Output> {
+/// The options of a Node command, before its script, that change how modules load: a preload, a loader,
+/// export conditions, an experimental module feature (not the ones that restrict or test the process).
+/// The verify step runs with them, or the app's own modules may not import. Node's spelling only: Bun and
+/// Deno name theirs differently.
+fn module_flags(args: &[String]) -> Vec<String> {
+    const NOT_MODULES: &[&str] = &["permission", "test", "sea-", "report", "repl"];
+    let mut out = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let name = a.split('=').next().unwrap_or_default();
+        if VALUE_FLAGS.contains(&a.as_str()) {
+            let Some(value) = it.next() else { break };
+            out.extend([a.clone(), value.clone()]);
+        } else if !a.starts_with('-') {
+            break;
+        } else if VALUE_FLAGS.contains(&name)
+            || name
+                .strip_prefix("--experimental-")
+                .or_else(|| name.strip_prefix("--no-experimental-"))
+                .is_some_and(|f| !NOT_MODULES.iter().any(|n| f.contains(n)))
+        {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// Runs a mode of runner.mjs. `flags` go to the runtime before the script.
+fn runner(ctx: &Ctx, node: &str, mode: &str, flags: &[String], job: Value) -> Result<Output> {
     let script = ctx.fast.join("runner.mjs");
     fs::write(&script, RUNNER)?;
     let job_path = ctx.fast.join(format!("job-{mode}.json"));
@@ -125,6 +154,7 @@ fn runner(ctx: &Ctx, node: &str, mode: &str, job: Value) -> Result<Output> {
     let runtime = runtime_of(node);
     let out = output(
         Command::new(node)
+            .args(flags)
             .args(runtime.script(&script))
             .arg(mode)
             .arg(&job_path)
@@ -166,7 +196,7 @@ pub fn profile(ctx: &Ctx, node: &str, args: &[String], duration: Option<f64>) ->
     ensure!(out.status.success(), "the app failed ({}):\n{}", out.status, tail(&combined(&out), 30));
     let result = ctx.fast.join("profile.json");
     let job = json!({ "root": ctx.root, "dir": dir, "entry": ctx.root.join(script), "out": result });
-    runner(ctx, node, "profile", job)?;
+    runner(ctx, node, "profile", &[], job)?;
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&result)?).context("reading the profile")?;
     Ok(profile.printed(&out))
 }
@@ -379,23 +409,26 @@ fn snake(name: &str) -> String {
             s.push(c);
         }
     }
-    match s.as_str() {
-        "type" | "match" | "fn" | "ref" | "move" | "loop" | "mod" | "use" | "impl" | "trait" | "struct" | "enum"
-        | "where" | "mut" | "self" | "super" | "crate" | "box" | "gen" | "dyn" | "unsafe" | "extern" | "pub" | "as"
-        | "in" => {
-            format!("r#{s}")
-        }
-        _ => s,
-    }
+    rust_ident(&s)
+}
+
+/// The Rust name of the parameter `name` at position `i`: its own name, or `arg{i}` where JavaScript
+/// destructures (`{ a, b }`, `[x, y]`) and there is no one name.
+fn param_name(i: usize, name: &str) -> String {
+    let plain = !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if plain { snake(name) } else { format!("arg{i}") }
 }
 
 pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
     let params: Vec<String> = hs
         .params
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
             let ty = p.annotation.as_deref().and_then(rust_type).unwrap_or_else(|| "serde_json::Value".into());
-            format!("{}: {ty}", snake(&p.name))
+            format!("{}: {ty}", param_name(i, &p.name))
         })
         .collect();
     let ret = hs.returns.as_deref().and_then(rust_type).unwrap_or_else(|| "serde_json::Value".into());
@@ -444,7 +477,9 @@ fn js_value(v: &Value) -> String {
                     .collect();
                 format!("{{ {} }}", inner.join(", "))
             }
-            Some((tag, x)) if tag == "$typed" => format!("{}{}", x[0].as_str().unwrap_or("TypedArray"), x[1]),
+            Some((tag, x)) if tag == "$typed" => {
+                format!("{}{}", x[0].as_str().unwrap_or("TypedArray"), js_value(&x[1]))
+            }
             Some((tag, x)) if tag == "$bigint" => format!("{}n", x.as_str().unwrap_or("0")),
             Some((tag, _)) if tag == "$undefined" => "undefined".into(),
             Some((tag, x)) if tag == "$float" => x.as_str().unwrap_or("NaN").to_string(),
@@ -579,10 +614,23 @@ pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
     );
     let mut patches = crate::native::Patches::new(ctx)?;
     patches.write(&file, &backend::append_marked(&text, "//", &format!("verifying {}", port.id), &hand_over))?;
-    let run = runner(ctx, node, "verify", job);
+    // the app's own options (a preload, a loader) that its modules may need to import
+    let flags = match runtime_of(node) {
+        Runtime::Node => module_flags(ctx.state.command.get(1..).unwrap_or_default()),
+        _ => vec![],
+    };
+    let run = runner(ctx, node, "verify", &flags, job);
     patches.restore()?;
     run?;
-    let mut v: Verify = serde_json::from_str(&fs::read_to_string(&out)?).context("reading verify results")?;
+    let report: Value = serde_json::from_str(&fs::read_to_string(&out)?).context("reading verify results")?;
+    if let Some(why) = report["original_error"].as_str() {
+        // without the original there are no edge cases and no timing, so a port slower than the JavaScript goes unseen
+        crate::ui::notice(format!(
+            "verify couldn't run the original {} ({why}): it only replayed the recorded calls, with no edge cases and no timing against the JavaScript",
+            port.func
+        ));
+    }
+    let mut v: Verify = serde_json::from_value(report).context("reading verify results")?;
     v.built = true;
     Ok(v)
 }
@@ -1349,6 +1397,55 @@ mod tests {
     }
 
     #[test]
+    fn scan_blocks_a_function_taking_a_runtime_handle_as_a_typed_parameter() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        let tmp = std::env::temp_dir();
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-node-opaque-param-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("work.ts"),
+            "import type { Stats } from 'node:fs';\n\
+             export function size(st: Stats, n: number): number {\n\
+             \x20 let t = 0;\n\
+             \x20 for (let i = 0; i < n; i++) t += (i * i) % 7;\n\
+             \x20 return t + st.size * 0;\n\
+             }\n\
+             export function plain(n: number): number {\n\
+             \x20 let t = 0;\n\
+             \x20 for (let i = 0; i < n; i++) t += (i * i) % 7;\n\
+             \x20 return t;\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app.ts"),
+            "import { statSync } from 'node:fs';\n\
+             import { size, plain } from './work.ts';\n\
+             const st = statSync('.');\n\
+             let total = 0;\n\
+             for (let r = 0; r < 50; r++) total += size(st, 400000) + plain(400000);\n\
+             console.log(total);\n",
+        )
+        .unwrap();
+        let scanned = crate::pipeline::scan(&dir, vec!["node".into(), "app.ts".into()], None);
+        let _ = fs::remove_dir_all(&dir);
+        let scanned = scanned.unwrap();
+        let find =
+            |name: &str| scanned.hotspots.iter().find(|h| h.name == name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(
+            find("size").blockers.iter().any(|b| b.contains("takes Stats from node:fs")),
+            "size should be blocked, got {:?}",
+            find("size").blockers
+        );
+        assert!(find("plain").portable(), "plain should stay portable, got {:?}", find("plain").blockers);
+    }
+
+    #[test]
     fn scan_handles_regex_literals_and_division_ambiguity() {
         if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
             eprintln!("no node on PATH, skipping");
@@ -1598,6 +1695,387 @@ assert.ok(!same([1e10, 3], [1e10, 4]));
 assert.ok(same(1.0, 1.0 + 5e-10) && !same(1.0, 1.0 + 2e-9));
 assert.ok(same(NaN, NaN) && !same(NaN, 0) && same(Infinity, Infinity) && !same(Infinity, -Infinity));
 assert.ok(!same([Number.MAX_VALUE, Infinity], [Number.MAX_VALUE, Number.MAX_VALUE]));
+"#,
+        )
+        .unwrap();
+        let out = Command::new("node").arg("check.mjs").current_dir(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", combined(&out));
+    }
+
+    #[test]
+    fn results_must_be_the_same_kind_of_value() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-node-same-kind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stripped = RUNNER.split("const [mode, jobPath]").next().unwrap();
+        fs::write(dir.join("lib.mjs"), format!("{stripped}\nexport {{ same }};\n")).unwrap();
+        fs::write(
+            dir.join("check.mjs"),
+            r#"import assert from "node:assert/strict";
+import { same } from "./lib.mjs";
+
+// a BigInt only matches a BigInt: a port returning a number would break `a + 1n` in the app
+assert.ok(same(1n, 1n) && !same(1n, 2n));
+for (const other of [1, "1", true, [], 1.5]) assert.ok(!same(1n, other) && !same(other, 1n));
+assert.ok(!same(0n, []) && !same(0n, 0));
+assert.ok(same(new BigInt64Array([1n, 2n]), new BigInt64Array([1n, 2n])) && !same(new BigInt64Array([1n]), new BigInt64Array([2n])));
+
+// so does the kind of container
+assert.ok(!same(new Float64Array([1, 2]), [1, 2]) && !same([1, 2], new Float64Array([1, 2])));
+assert.ok(!same(new Int32Array([1]), new Uint8Array([1])) && same(new Int32Array([1]), new Int32Array([1])));
+assert.ok(!same(new Set([1]), {}) && !same({}, new Set([1])) && !same(new Map([[1, 2]]), {}) && !same({}, new Map()));
+assert.ok(!same(new Set(), new Map()) && !same([1, 2], { 0: 1, 1: 2 }) && !same({ 0: 1, 1: 2 }, [1, 2]));
+assert.ok(same(new Set([1, 2]), new Set([2, 1])) && same(new Map([[1, 2]]), new Map([[1, 2]])));
+assert.ok(same({ a: [1, { b: 2 }], c: null }, { a: [1, { b: 2 }], c: null }) && same(Object.create(null), {}));
+
+// whole numbers in the exact range are exact, with no 1e-9 slack; above 2^53 every number is whole and has it
+assert.ok(!same(4000000000, 4000000003) && !same(2 ** 40, 2 ** 40 + 1000) && !same(1e15, 1e15 + 1));
+assert.ok(same(2 ** 60, 2 ** 60 + 256) && !same(2 ** 60, 2 ** 61));
+assert.ok(same(1.0, 1.0 + 5e-10) && same(4e9, 4e9 + 4e-9) && !same(4e9, 4e9 + 1));
+"#,
+        )
+        .unwrap();
+        let out = Command::new("node").arg("check.mjs").current_dir(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", combined(&out));
+    }
+
+    #[test]
+    fn describe_takes_the_whole_body_of_arrows_and_of_functions_with_object_return_types() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fa-node-describe-body-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stripped = RUNNER.split("const [mode, jobPath]").next().unwrap();
+        fs::write(dir.join("lib.mjs"), format!("{stripped}\nexport {{ describe }};\n")).unwrap();
+        fs::write(
+            dir.join("check.mjs"),
+            r#"import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe } from "./lib.mjs";
+
+const root = process.cwd();
+// CRLF, as on Windows
+const lines = [
+  "export const score = (xs) =>",
+  "  xs.reduce((a, x) => a + Math.random() * x, 0);",
+  "export const make = (a, b) => ({",
+  "  a,",
+  "  b: Date.now(),",
+  "});",
+  "export const stamp = (xs) => xs.reduce((a, x) => { a += x; return a + Date.now(); }, 0);",
+  "export function stats(xs: number[]): { sum: number; n: number } {",
+  "  console.log('hi');",
+  "  return { sum: 0, n: xs.length };",
+  "}",
+  "export const typed = (x: number): { a: number } => ({ a: Math.random() * x });",
+  "export const gen = (xs: number[]) => new Map<string, number>(xs.map((x) => [String(x), x] as [string, number]));",
+  "export const tern = (x: number): number =>",
+  "  x > 0",
+  "    ? 1",
+  "    : 2;",
+  "export const noSemi = (x: number) => x + 1",
+  "export const after = (x: number) => x * 2;",
+  "export function listed(xs: Array<{ a: number }>): Array<{ b: number }> {",
+  "  return xs.map((x) => ({ b: x.a }));",
+  "}",
+  "export function hot({ a, b }, n) {",
+  "  return a + b + n;",
+  "}",
+  "export function hot2({ a: x, b }, n) {",
+  "  return x + b + n;",
+  "}",
+  "export function hot3([a, b]: number[], { c }: { c: number }) {",
+  "  return a + b + c;",
+  "}",
+];
+const file = path.join(root, "work.ts");
+fs.writeFileSync(file, lines.join("\r\n") + "\r\n");
+const info = (name) => {
+  const line0 = lines.findIndex((l) => l.startsWith("export function " + name + "(") || l.startsWith("export const " + name + " ="));
+  const hs = describe(file, line0, name, null, root);
+  assert.ok(hs, name + " wasn't described");
+  return hs;
+};
+const has = (hs, what) => hs.blockers.some((b) => b.includes(what));
+
+// an arrow whose body takes several lines is all there: its blockers are found and its source is whole
+const score = info("score");
+assert.ok(has(score, "Math.random"), `${score.blockers}`);
+assert.ok(score.source.includes("xs.reduce") && score.source.endsWith("0);"), score.source);
+assert.equal(score.end_line, 2);
+const make = info("make");
+assert.ok(has(make, "Date.now"), `${make.blockers}`);
+assert.equal(make.end_line, 6);
+assert.ok(make.source.endsWith("});"), make.source);
+// a `;` inside a block in the body doesn't end it
+const stamp = info("stamp");
+assert.ok(has(stamp, "Date.now") && stamp.source.endsWith("}, 0);"), `${stamp.blockers} ${stamp.source}`);
+// nor does the comma in type arguments, nor a ternary's `:`
+assert.ok(info("gen").source.endsWith("]));"), info("gen").source);
+const tern = info("tern");
+assert.ok(tern.source.endsWith("2;") && tern.end_line === 17, `${tern.end_line} ${tern.source}`);
+// no `;`: the expression ends with its line, and the next function isn't part of it
+const noSemi = info("noSemi");
+assert.ok(noSemi.source.endsWith("x + 1") && noSemi.end_line === 18, `${noSemi.end_line} ${noSemi.source}`);
+
+// an object type as the return type isn't the body
+const stats = info("stats");
+assert.ok(has(stats, "console"), `${stats.blockers}`);
+assert.ok(stats.source.includes("n: xs.length") && stats.source.endsWith("}") && stats.end_line === 11, stats.source);
+assert.ok(has(info("typed"), "Math.random"), `${info("typed").blockers}`);
+const listed = info("listed");
+assert.deepEqual(listed.blockers, []);
+assert.ok(listed.source.includes("xs.map") && listed.end_line === 22, listed.source);
+
+// destructured parameters keep their whole pattern as the name, annotation apart
+const names = (name) => info(name).params.map((p) => [p.name, p.annotation]);
+assert.deepEqual(names("hot"), [["{ a, b }", null], ["n", null]]);
+assert.deepEqual(names("hot2"), [["{ a: x, b }", null], ["n", null]]);
+assert.deepEqual(names("hot3"), [["[a, b]", "number[]"], ["{ c }", "{ c: number }"]]);
+"#,
+        )
+        .unwrap();
+        let out = Command::new("node").arg("check.mjs").current_dir(&dir).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", combined(&out));
+    }
+
+    #[test]
+    fn destructured_parameters_get_plain_rust_names() {
+        let param = |name: &str| crate::hotspot::Param { name: name.into(), ..Default::default() };
+        let hs = Hotspot {
+            id: "work.hot".into(),
+            file: "work.mjs".into(),
+            name: "hot".into(),
+            params: ["{ a, b }", "n", "[x, y]", "{ a: x, b }", "$opts", "maxLen", "{}"].map(param).to_vec(),
+            ..Default::default()
+        };
+        let port = Port {
+            id: "work.hot".into(),
+            file: "work.mjs".into(),
+            module: "work".into(),
+            func: "hot".into(),
+            ext: "fa_work_hot".into(),
+            crate_dir: ".fast/ports/work.hot".into(),
+            recorded: 1,
+            calls_seen: 1,
+            verify: None,
+            enabled: false,
+            lang: crate::backend::Lang::Node,
+            owner: None,
+            line: 1,
+            sources: vec![],
+        };
+        let lib = lib_rs(&hs, &port);
+        assert!(
+            lib.contains(
+                "pub fn hot(arg0: serde_json::Value, n: serde_json::Value, arg2: serde_json::Value, arg3: serde_json::Value, _opts: serde_json::Value, max_len: serde_json::Value, arg6: serde_json::Value)"
+            ),
+            "{lib}"
+        );
+    }
+
+    #[test]
+    fn the_apps_module_options_go_to_the_verify_step() {
+        let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            module_flags(&args("--require ./setup.cjs --import tsx app.mjs --require other")),
+            args("--require ./setup.cjs --import tsx")
+        );
+        assert_eq!(
+            module_flags(&args(
+                "-r ./a.cjs --conditions=dev -C custom --experimental-vm-modules --no-experimental-require-module app.js"
+            )),
+            args("-r ./a.cjs --conditions=dev -C custom --experimental-vm-modules --no-experimental-require-module")
+        );
+        // what changes the process rather than how modules load stays out
+        assert_eq!(
+            module_flags(&args(
+                "--cpu-prof --experimental-permission --experimental-test-coverage --max-old-space-size=100 --loader ts-node/esm app.ts"
+            )),
+            args("--loader ts-node/esm")
+        );
+        assert!(module_flags(&args("app.js --require x")).is_empty());
+        assert!(module_flags(&args("--require")).is_empty());
+    }
+
+    #[test]
+    fn verify_runs_the_original_with_the_apps_module_options() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        let tmp = std::env::temp_dir();
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-node-verify-flags-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // the module only loads where setup.cjs ran first, as the app's  node --require ./setup.cjs  does
+        fs::write(dir.join("setup.cjs"), "globalThis.BASE = 10;\n").unwrap();
+        fs::write(
+            dir.join("work.mjs"),
+            "if (globalThis.BASE !== 10) throw new Error(\"setup.cjs didn't run\");\n\
+             export function total(xs) {\n  let t = globalThis.BASE - 10;\n  for (const x of xs) t += x * 2;\n  return t;\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("addon.cjs"), "exports.total = (xs) => xs.reduce((t, x) => t + x * 2, 0);\n").unwrap();
+        fs::write(
+            dir.join("cases.jsonl"),
+            "{\"args\":[[1,2,3]],\"result\":12}\n{\"args\":[[4,5,6,7]],\"result\":44}\n",
+        )
+        .unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let verify = |flags: &[String]| {
+            let job = json!({
+                "addon": dir.join("addon.cjs"), "js_name": "total", "func": "total", "module_file": dir.join("work.mjs"),
+                "cases": dir.join("cases.jsonl"), "held_out": 0, "out": dir.join("report.json"), "budget": 0.05,
+            });
+            runner(&ctx, "node", "verify", flags, job).map(|_| {
+                let text = fs::read_to_string(dir.join("report.json")).unwrap();
+                serde_json::from_str::<Value>(&text).unwrap()
+            })
+        };
+        let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let without = verify(&[]);
+        let with = verify(&module_flags(&args("--require ./setup.cjs work.mjs")));
+        let _ = fs::remove_dir_all(&dir);
+        // the recorded calls replay either way, but the report says the original wasn't there
+        let without = without.unwrap();
+        assert_eq!((without["passed"].clone(), without["derived"].clone()), (json!(2), json!(0)), "{without}");
+        assert!(without["original_error"].as_str().is_some_and(|e| e.contains("setup.cjs didn't run")), "{without}");
+        assert!(without.get("micro").is_none(), "{without}");
+        let with = with.unwrap();
+        assert_eq!(with["passed"], with["total"], "{with}");
+        assert!(with["derived"].as_u64().unwrap() > 0, "{with}");
+        assert!(with.get("original_error").is_none() && with["micro"]["original_ns"].as_f64().unwrap() > 0.0, "{with}");
+    }
+
+    /// Runs `app` (CommonJS) with the recorder preloaded: what it printed on failure, the summary and the lines.
+    fn record_app(name: &str, app: &str) -> (Output, Value, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("fa-node-rec-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("recorder.cjs"), RECORDER).unwrap();
+        fs::write(dir.join("app.cjs"), app).unwrap();
+        let out = Command::new("node")
+            .args(["--require", "./recorder.cjs", "app.cjs"])
+            .current_dir(&dir)
+            .env("FAST_ANYTHING_RECORD_OUT", dir.join("rec.jsonl"))
+            .env("FAST_ANYTHING_RECORD_META", dir.join("rec.meta.json"))
+            .env("FAST_ANYTHING_RECORD_LIMIT", "500")
+            .output()
+            .unwrap();
+        let meta = fs::read_to_string(dir.join("rec.meta.json")).unwrap_or_default();
+        let lines: Vec<String> =
+            fs::read_to_string(dir.join("rec.jsonl")).unwrap_or_default().lines().map(String::from).collect();
+        let _ = fs::remove_dir_all(&dir);
+        (out, serde_json::from_str(&meta).unwrap_or(Value::Null), lines)
+    }
+
+    #[test]
+    fn big_arguments_are_recorded_within_a_budget() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        // 120 calls with 150,000 numbers each are about 360 MB of JSON: more than are kept
+        let (out, meta, lines) = record_app(
+            "big",
+            "function total(xs, k) {\n  let s = 0;\n  for (let i = 0; i < xs.length; i++) s += xs[i] * k;\n  return s;\n}\n\
+             const wrapped = globalThis.__fastAnythingWrap(total);\n\
+             let t = 0;\n\
+             for (let r = 0; r < 120; r++) {\n  const xs = new Float64Array(150000);\n  for (let i = 0; i < xs.length; i++) xs[i] = Math.random();\n  t += wrapped(xs, 2);\n}\n\
+             console.log(t > 0);\n",
+        );
+        assert!(out.status.success(), "{}", combined(&out));
+        assert_eq!(meta["calls"], json!(120), "{meta}");
+        let kept = lines.len();
+        assert!((1..120).contains(&kept), "kept {kept} calls");
+        assert_eq!(meta["kept"], json!(kept), "{meta}");
+        let size: usize = lines.iter().map(String::len).sum();
+        assert!(size <= 65_000_000, "{size} bytes recorded");
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["args"][0]["$typed"][1].as_array().map(Vec::len), Some(150_000));
+
+        // one call over the limit isn't recorded, and the summary says why
+        let (out, meta, lines) = record_app(
+            "huge",
+            "const f = globalThis.__fastAnythingWrap((xs) => xs.length);\nconsole.log(f(new Float64Array(9000000)));\n",
+        );
+        assert!(out.status.success(), "{}", combined(&out));
+        assert_eq!(
+            (meta["calls"].clone(), meta["kept"].clone(), meta["skipped"].clone()),
+            (json!(1), json!(0), json!(1))
+        );
+        assert!(lines.is_empty());
+        assert!(meta["unsupported"][0].as_str().is_some_and(|m| m.contains("too big to record")), "{meta}");
+    }
+
+    #[test]
+    fn typed_arrays_are_recorded_and_replayed_with_nan_infinity_and_negative_zero() {
+        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no node on PATH, skipping");
+            return;
+        }
+        let app = |body: &str| {
+            format!(
+                "const sum = globalThis.__fastAnythingWrap((xs) => {{ let t = 0; for (const x of xs) t += x; return t; }});\n\
+                 const fill = globalThis.__fastAnythingWrap((xs) => {{ xs[0] = 7; return xs.length; }});\n{body}\n"
+            )
+        };
+        let (out, meta, lines) = record_app(
+            "typed",
+            &app(
+                "sum(new Float64Array([NaN, Infinity, -Infinity, -0, 1.5]));\nsum(Buffer.from([1, 2, 3]));\nfill(new Float64Array(0));\n",
+            ),
+        );
+        assert!(out.status.success(), "{}", combined(&out));
+        // no change to a typed array (a Buffer is one too) is seen where there is none
+        assert_eq!(meta["mutates"], json!(false), "{meta}");
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            first["args"][0],
+            json!({ "$typed": ["Float64Array", [{ "$float": "NaN" }, { "$float": "Infinity" }, { "$float": "-Infinity" }, { "$float": "-0" }, 1.5]] })
+        );
+        assert_eq!(first["result"], json!({ "$float": "NaN" }));
+
+        let (out, meta, _) = record_app("typed-mutates", &app("fill(new Float64Array([1, 2]));\n"));
+        assert!(out.status.success(), "{}", combined(&out));
+        assert_eq!(meta["mutates"], json!(true), "{meta}");
+
+        // and replay reads them back the way they were
+        let dir = std::env::temp_dir().join(format!("fa-node-typed-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stripped = RUNNER.split("const [mode, jobPath]").next().unwrap();
+        fs::write(dir.join("lib.mjs"), format!("{stripped}\nexport {{ dec, enc, same }};\n")).unwrap();
+        fs::write(dir.join("line.json"), &lines[0]).unwrap();
+        fs::write(
+            dir.join("check.mjs"),
+            r#"import assert from "node:assert/strict";
+import fs from "node:fs";
+import { dec, enc, same } from "./lib.mjs";
+
+const line = JSON.parse(fs.readFileSync("line.json", "utf8"));
+const [xs] = dec(line.args);
+assert.ok(xs instanceof Float64Array && xs.length === 5);
+assert.ok(Number.isNaN(xs[0]) && xs[1] === Infinity && xs[2] === -Infinity && Object.is(xs[3], -0) && xs[4] === 1.5);
+assert.ok(Number.isNaN(dec(line.result)));
+assert.deepEqual(enc(xs), line.args[0]);
+// the special values stay apart, so none of them hides another from the edge cases
+const keys = [NaN, Infinity, -Infinity, -0, 0].map((x) => JSON.stringify(enc(new Float64Array([x]))));
+assert.equal(new Set(keys).size, 5);
+assert.ok(same(xs, dec(line.args)[0]) && !same(xs, new Float64Array([NaN, Infinity, -Infinity, 0, 1.5])));
 "#,
         )
         .unwrap();
@@ -2457,6 +2935,11 @@ assert.ok(!same([Number.MAX_VALUE, Infinity], [Number.MAX_VALUE, Number.MAX_VALU
         assert!(is_node("node") && is_node("/usr/bin/node") && is_node("C:\\nodejs\\node.exe") && !is_node("python"));
         assert_eq!(snake("editDistance"), "edit_distance");
         assert_eq!(snake("type"), "r#type");
+        assert_eq!(snake("self"), "self_");
+        assert_eq!(snake("super"), "super_");
+        assert_eq!(snake("crate"), "crate_");
+        assert_eq!(snake("final"), "r#final");
+        assert_eq!(snake("$"), "__");
     }
 
     #[test]

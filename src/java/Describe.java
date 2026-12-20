@@ -117,7 +117,14 @@ public class Describe {
                 }
                 @Override public Void visitAssignment(AssignmentTree a, Void x) { wrote(a.getVariable()); return super.visitAssignment(a, x); }
                 @Override public Void visitCompoundAssignment(CompoundAssignmentTree a, Void x) { wrote(a.getVariable()); return super.visitCompoundAssignment(a, x); }
-                @Override public Void visitUnary(UnaryTree u, Void x) { wrote(u.getExpression()); return super.visitUnary(u, x); }
+                @Override public Void visitUnary(UnaryTree u, Void x) {
+                    // only ++ and -- write; !FLAG, ~MASK and -EPS just read
+                    switch (u.getKind()) {
+                        case PREFIX_INCREMENT, PREFIX_DECREMENT, POSTFIX_INCREMENT, POSTFIX_DECREMENT -> wrote(u.getExpression());
+                        default -> { }
+                    }
+                    return super.visitUnary(u, x);
+                }
                 @Override public Void visitLambdaExpression(LambdaExpressionTree l, Void x) { return super.visitLambdaExpression(l, x); }
             }.scan(mt.getBody(), null);
             if (!io.isEmpty()) blockers.add("does I/O: " + String.join(", ", io.stream().limit(3).toList()));
